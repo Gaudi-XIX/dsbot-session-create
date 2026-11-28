@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,9 +44,25 @@ def grab(pattern, text, label):
     return match.groups()
 
 
-def package_version():
+def package_json():
     with open(PACKAGE, "r", encoding="utf-8") as handle:
-        return json.load(handle)["version"]
+        return json.load(handle)
+
+
+def package_version():
+    return package_json()["version"]
+
+
+def build_args(outfile):
+    """The package's own build command, retargeted at `outfile`."""
+    script = shlex.split(package_json()["scripts"]["build"])
+    args = script[1:]  # drop the leading `bun`
+    for i, arg in enumerate(args):
+        if arg.startswith("--outfile="):
+            args[i] = "--outfile=%s" % outfile
+        elif arg == "--outfile" and i + 1 < len(args):
+            args[i + 1] = outfile
+    return args
 
 
 def bun_path():
@@ -66,8 +83,7 @@ def build(bun, check):
     os.makedirs(scratch, exist_ok=True)
     fresh = os.path.join(scratch, "doc-stats-check.js")
     try:
-        run([bun, "build", "src/index.ts", "--target=node", "--format=esm",
-             "--outfile=%s" % fresh, "--external", "@deepseek-ai/dsh-tools"])
+        run([bun] + build_args(fresh))
         with open(fresh, "rb") as handle:
             fresh_bytes = handle.read()
     finally:
@@ -76,6 +92,11 @@ def build(bun, check):
     with open(BUILT, "rb") as handle:
         committed = handle.read()
     return fresh_bytes, fresh_bytes != committed
+
+
+def kb_of(nbytes):
+    """Decimal kilobytes, matching what `bun build` prints."""
+    return f"{nbytes / 1000:.2f}"
 
 
 def collect(check):
@@ -99,7 +120,7 @@ def collect(check):
         "tests": tests,
         "files": files,
         "bytes": f"{len(blob):,}",
-        "kb": f"{len(blob) / 1000:.2f}",
+        "kb": kb_of(len(blob)),
         "sha": hashlib.sha256(blob).hexdigest(),
         "needs_user": str(blob.count(b"[NEEDS USER]")),
         "set_interval": str(blob.count(b"setInterval(")),
@@ -146,7 +167,7 @@ def load_lines(path):
     with open(path, "r", encoding="utf-8", newline="") as handle:
         raw = handle.read()
     eol = "\r\n" if "\r\n" in raw else "\n"
-    return [line.rstrip("\r") for line in raw.split(eol)], eol
+    return raw.replace("\r\n", "\n").split("\n"), eol
 
 
 def find_entry_bounds(lines, heading):
