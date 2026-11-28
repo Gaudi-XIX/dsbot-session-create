@@ -1,0 +1,182 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  DEFAULT_LAUNCH_CONFIG,
+  LAUNCH_OPTIONS_ENV,
+  LAUNCH_OPTIONS_FILE,
+  loadLaunchConfig,
+} from '../src/config'
+
+const TMP_ROOT = join(import.meta.dir, '..', '.tmp', 'config')
+let caseRoot: string
+
+beforeAll(async () => {
+  await mkdir(TMP_ROOT, { recursive: true })
+  caseRoot = await mkdtemp(join(TMP_ROOT, 'case-'))
+})
+
+afterAll(async () => {
+  await rm(caseRoot, { force: true, recursive: true })
+})
+
+function envOf(configPath: string): NodeJS.ProcessEnv {
+  return { [LAUNCH_OPTIONS_ENV]: configPath }
+}
+
+describe('launch-options.json 本地启动配置', () => {
+  test('首次加载写带整行注释的模板，默认六字段落盘', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'template-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    const text = await readFile(path, 'utf8')
+    expect(text.startsWith('//')).toBe(true)
+    expect(text).toContain(`"model": ""`)
+    expect(text).toContain(`"deadlineMinutes": ""`)
+    expect(text.split('\n').filter(line => line.trimStart().startsWith('//')).length).toBeGreaterThan(3)
+  })
+
+  test('env 覆盖路径生效；不写 env 时按 sessionCreateDir 落点', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'override-'))
+    const overridePath = join(dir, 'override.json')
+    const home = join(dir, 'home')
+    expect(loadLaunchConfig({ env: envOf(overridePath), home, log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    expect(loadLaunchConfig({ env: {}, home, log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    const [fromOverride, fromDefault] = await Promise.all([
+      readFile(overridePath, 'utf8'),
+      readFile(join(home, '.dsh', 'bot', 'session-create', LAUNCH_OPTIONS_FILE), 'utf8'),
+    ])
+    expect(fromOverride).toContain('"team_mode": false')
+    expect(fromDefault).toContain('"permission": "danger-full-access"')
+  })
+
+  test('已有配置的整行注释被剥离，非默认值生效', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'comments-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    await writeFile(path, [
+      '// header',
+      '{',
+      '  // inline key comment on its own line',
+      '  "model": "magpie-gateway/group/pool",',
+      '  "effort": "high",',
+      '  "permission": "auto",',
+      '  "preset": "ptc",',
+      '  "team_mode": true,',
+      '  "deadlineMinutes": 12',
+      '}',
+      '',
+    ].join('\n'))
+    expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual({
+      model: 'magpie-gateway/group/pool',
+      effort: 'high',
+      permission: 'auto',
+      preset: 'ptc',
+      team_mode: true,
+      deadlineMinutes: 12,
+    })
+  })
+
+  test('未知字段、错类型、坏 model、非正 deadline 一律 config-invalid', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'invalid-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    const bad = [
+      '{"model":"","extra":1}',
+      '{"model":42}',
+      '{"model":"a"}',
+      '{"model":"/a"}',
+      '{"model":"a/"}',
+      '{"deadlineMinutes":0}',
+      '{"deadlineMinutes":-1}',
+      '{"deadlineMinutes":"5"}',
+      '{"team_mode":"true"}',
+      '[]',
+      '{broken',
+    ]
+    for (const text of bad) {
+      await writeFile(path, text)
+      try {
+        loadLaunchConfig({ env: envOf(path), log: () => {} })
+        throw new Error(`expected config-invalid for ${text}`)
+      } catch (error) {
+        expect((error as Error).message).toContain(text === '{broken' ? 'JSON' : text.startsWith('[]') ? '对象' : 'launch-options.json')
+        expect((error as { code?: string }).code).toBe('config-invalid')
+      }
+    }
+  })
+
+  test('已有配置读失败 fail-closed；落点目录不存在时先建目录再写模板', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'io-'))
+    const badDir = join(dir, 'is-a-dir')
+    await mkdir(badDir)
+    const asDirectory = badDir
+    expect(() => loadLaunchConfig({ env: envOf(asDirectory), log: () => {} })).toThrow(/config-invalid|读取 launch-options.json 失败/)
+
+    const warnings: string[] = []
+    const created = join(dir, 'missing', LAUNCH_OPTIONS_FILE)
+    expect(loadLaunchConfig({ env: envOf(created), log: message => warnings.push(message) })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    expect(warnings).toEqual([])
+    const text = await readFile(created, 'utf8')
+    expect(text).toContain('"model": ""')
+    expect(text).toContain('"permission": "danger-full-access"')
+    expect(text).toContain('"team_mode": false')
+    expect(text).toContain('"deadlineMinutes": ""')
+  })
+
+  test('首次生成模板：初值读宿主「新建会话」当前默认参数', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'host-defaults-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    const host = {
+      agentDefaultModel: { currentSelection: () => ({ provider: 'prov-a', model: 'grp/pool', reasoningEffort: 'high' }) },
+      permissionPresets: { defaultPreset: 'workspace-write' },
+      agentPresets: { defaultId: 'ptc' },
+      agentTeams: { defaultEnabled: true },
+    }
+    expect(loadLaunchConfig({ env: envOf(path), host, log: () => {} })).toEqual({
+      model: 'prov-a/grp/pool',
+      effort: 'high',
+      permission: 'workspace-write',
+      preset: 'ptc',
+      team_mode: true,
+      deadlineMinutes: '',
+    })
+    const text = await readFile(path, 'utf8')
+    expect(text).toContain('"model": "prov-a/grp/pool"')
+    expect(text).toContain('"effort": "high"')
+    expect(text).toContain('"permission": "workspace-write"')
+    expect(text).toContain('"preset": "ptc"')
+    expect(text).toContain('"team_mode": true')
+    // 生成后 JSON 即单一事实源：再读走文件，不再碰宿主（宿主此刻改默认也不回写）。
+    expect(loadLaunchConfig({ env: envOf(path), host: undefined, log: () => {} })).toEqual({
+      model: 'prov-a/grp/pool',
+      effort: 'high',
+      permission: 'workspace-write',
+      preset: 'ptc',
+      team_mode: true,
+      deadlineMinutes: '',
+    })
+  })
+
+  test('宿主读不到默认参数时逐字段回落内置默认', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'host-empty-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    expect(loadLaunchConfig({ env: envOf(path), host: {}, log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    const text = await readFile(path, 'utf8')
+    expect(text).toContain('"model": ""')
+    expect(text).toContain('"permission": "danger-full-access"')
+    expect(text).toContain('"preset": "standard"')
+    expect(text).toContain('"team_mode": false')
+  })
+
+  test('宿主默认参数读取抛异常时逐字段回落，不让模板生成失败', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'host-throw-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    const host = {
+      agentDefaultModel: { currentSelection: () => { throw new Error('boom') } },
+      permissionPresets: { get defaultPreset(): string { throw new Error('boom') }, catalog: () => { throw new Error('boom') } },
+      agentPresets: { get defaultId(): string { throw new Error('boom') } },
+      agentTeams: { get defaultEnabled(): boolean { throw new Error('boom') } },
+    }
+    expect(loadLaunchConfig({ env: envOf(path), host, log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+    expect((await readFile(path, 'utf8'))).toContain('"permission": "danger-full-access"')
+  })
+})

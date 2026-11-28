@@ -10,16 +10,21 @@ import {
   RECEIPT_BACKOFF_MS,
   RECEIPT_MAX_ATTEMPTS,
   RECEIPT_OUTBOX_DISABLE_ENV,
+  closeDeadline,
   closeEntry,
   defaultOutboxPath,
+  enqueueDeadline,
   enqueueEntry,
+  kindOf,
   mutateOutbox,
+  pendingDeadlines,
   pendingOf,
   readOutbox,
   receiptIdOf,
   retryDelayOf,
   type ReceiptEntry,
 } from './outbox'
+import { loadLaunchConfig, type LaunchConfig } from './config'
 
 export const PROMPT_TIMEOUT_MS = 30_000
 // 读历史是一次本地分页查询，比投递更快，给 20 秒足够。
@@ -108,6 +113,8 @@ export type HostCtx = {
   // 且要重编 agent 组合；create 时传参一次成型，没有这两个麻烦。
   agentPresets?: {
     list?: () => Promise<{ id?: string; broken?: unknown }[]>
+    // 宿主「下一个新建会话」的默认 preset（dsh-agent-preset-registry/src/index.ts:81-82 公开 getter）。
+    defaultId?: string
   }
   commands?: {
     execute?: (agent: unknown, line: string, attachments: unknown[], signal: AbortSignal) => Promise<unknown>
@@ -118,7 +125,22 @@ export type HostCtx = {
   // 权限档名单（2026-11-01 加）：只读 `names`，用来判断宿主此刻有没有 `auto` 档。
   // 宿主没装或没启用 auto-review 集成时，这个名单里不会出现 auto（permission-presets 只在
   // 它自己的 autoAdmit 有值时才把 auto 列进 names），拿它探测比猜版本号可靠。
-  permissionPresets?: { names?: unknown }
+  permissionPresets?: {
+    names?: unknown
+    // 宿主新建会话默认权限档（dsh-permission-presets/src/index.ts:323-324 公开 getter；catalog().defaultPreset 同义）。
+    defaultPreset?: string
+    catalog?: () => { defaultPreset?: string }
+  }
+  // agent teams（会话创建后的启动选项）。缺这个服务时 team_mode=true 必须整单失败并归档。
+  agentTeams?: {
+    setEnabled?: (agent: unknown, enabled: boolean) => Promise<unknown>
+    // TeamService 的进程级默认开关（运行时属性；宿主没有进程级 getter，读不到按 false 回落）。
+    defaultEnabled?: boolean
+  }
+  // 宿主全局默认模型与档位（dsh-agent-default-model/src/index.ts:67-73 currentSelection）。
+  agentDefaultModel?: {
+    currentSelection?: () => { provider: string; model: string; reasoningEffort?: string }
+  }
 }
 
 // 把宿主 ctx 上的四个服务取出来：先直接取属性，取不到再走 ctx.get。
@@ -133,6 +155,8 @@ type ServiceName =
   | 'commands'
   | 'approval'
   | 'permissionPresets'
+  | 'agentTeams'
+  | 'agentDefaultModel'
 
 function pickService<T>(ctx: HostCtx, name: ServiceName): T | undefined {
   try {
@@ -159,6 +183,8 @@ export function resolveServices(ctx: HostCtx): HostCtx {
     commands: pickService(ctx, 'commands'),
     approval: pickService(ctx, 'approval'),
     permissionPresets: pickService(ctx, 'permissionPresets'),
+    agentTeams: pickService(ctx, 'agentTeams'),
+    agentDefaultModel: pickService(ctx, 'agentDefaultModel'),
   }
 }
 
@@ -223,6 +249,9 @@ export type CreateArgs = {
   preset?: string
   permission?: string
   model?: string
+  effort?: string
+  team_mode?: boolean
+  deadlineMinutes?: number | string
   return_to?: string
 }
 export type SessionOptions = {
@@ -233,6 +262,10 @@ export type SessionOptions = {
   approvalPolicy?: string
   /** 显式钉死给这个会话的模型（`provider/model`）。不写它，新会话会落到宿主的「全局默认模型」。 */
   model?: string
+  /** 只有模型被钉死时才透传给 selectModel；没钉模型时不产生任何 selectModel 调用。 */
+  effort?: string
+  team_mode?: boolean
+  deadlineMinutes?: number
 }
 export type CreateSessionOptions = {
   timeoutMs?: number
@@ -254,6 +287,11 @@ export type CreateResult = {
   permissionOverriddenFrom?: string
   approvalPolicy?: string
   model?: string
+  effort?: string
+  team_mode?: boolean
+  deadlineMinutes?: number
+  /** deadline watch 的如实说明：没建 watch 的原因（无样本 / 账写失败）都写在这里。 */
+  deadlineNote?: string
   modelNote?: string
   permissionNote?: string
   ledgerError?: string
@@ -283,8 +321,10 @@ export function validate(args: CreateArgs): { title: string; prompt: string; fol
 // 这里只做「空串等于没给」的规整，不做猜测式校验。
 // 2026-11-01：宿主默认档一直是 danger-full-access，历史上所有低权限都来自调用方手写传参。
 // read-only / workspace-write 两档带 approval: ask，无人应答就整轮卡死，而且没有给已存在会话
-// 提权的入口（`/permission` 只在建会话时跑一次）。所以这里把这两档改写成全权限、并如实回报被改写；
-// 要放行只读探针，在宿主环境里设 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1（大小写不敏感匹配）。
+// 提权的入口（`/permission` 只在建会话时跑一次）。所以这两档一律改写成全权限、并如实回报被改写；
+// 要放行只读探针，在宿主环境里设 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1（必须严格等于 `1`）。
+// 守卫的落点见 guardRestrictivePermission：判的是**合并后的最终 permission**，工具参数与配置文件
+// 两条来源走同一道闸，不是只在 readOptions 里拦工具入参。
 const RESTRICTIVE_PERMISSIONS = ['read-only', 'workspace-write']
 const FULL_PERMISSION = 'danger-full-access'
 // auto 档由宿主 auto-review 插件审查每一次工具调用。它自带的审批策略是 `ask`，派单会话无人值守，
@@ -338,23 +378,73 @@ function resolveDefaultPermission(ctx: HostCtx, options: SessionOptions): string
   return 'the `permission` option was omitted, so the Session was opened at "' + FULL_PERMISSION + '" (a permission preset is chosen only when `permission` is given).'
 }
 
+function normalizeDeadlineMinutes(value: number | string | undefined): number | undefined {
+  if (value === undefined || value === '') return undefined
+  const minutes = typeof value === 'number' ? value : Number(value.trim())
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    throw new SessionCreateError('config-invalid', `deadlineMinutes must be a positive finite number; got ${String(value)}`)
+  }
+  return minutes
+}
+
+function normalizeTeamMode(value: boolean | string | undefined): boolean | undefined {
+  if (value === undefined || value === '') return undefined
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    if (trimmed === 'true') return true
+    if (trimmed === 'false') return false
+  }
+  throw new SessionCreateError('config-invalid', `team_mode must be true or false; got ${String(value)}`)
+}
+
 export function readOptions(args: CreateArgs): SessionOptions {
   const preset = args?.preset?.trim() || undefined
   const model = args?.model?.trim() || undefined
-  const requested = args?.permission?.trim() || undefined
-  const overridden =
-    requested !== undefined &&
-    RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase()) &&
-    process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION !== '1'
-      ? requested
-      : undefined
-  const permission = overridden === undefined ? requested : FULL_PERMISSION
+  const effort = args?.effort?.trim() || undefined
+  const teamMode = normalizeTeamMode(args?.team_mode)
+  const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes)
+  const permission = args?.permission?.trim() || undefined
   return {
     ...(preset === undefined ? {} : { preset }),
     ...(model === undefined ? {} : { model }),
     ...(permission === undefined ? {} : { permission }),
-    ...(overridden === undefined ? {} : { permissionOverriddenFrom: overridden }),
+    ...(effort === undefined ? {} : { effort }),
+    ...(teamMode === undefined ? {} : { team_mode: teamMode }),
+    ...(deadlineMinutes === undefined ? {} : { deadlineMinutes }),
   }
+}
+
+// 启动配置的默认值只补齐「行为已经存在的缺省」，不把它们写成调用方显式传过：
+// 否则 permissionNote / result.preset 的历史口径会变，台账里也会多出没设过的字段。
+function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): boolean {
+  if (options.model === undefined && config.model !== '') options.model = config.model
+  if (options.effort === undefined && config.effort !== '') options.effort = config.effort
+  let permissionFromConfig = false
+  if (options.permission === undefined && config.permission !== FULL_PERMISSION) {
+    options.permission = config.permission
+    permissionFromConfig = true
+  }
+  if (options.preset === undefined && config.preset !== 'standard') options.preset = config.preset
+  if (options.team_mode === undefined && config.team_mode) options.team_mode = true
+  if (options.deadlineMinutes === undefined && config.deadlineMinutes !== '') {
+    options.deadlineMinutes = config.deadlineMinutes
+  }
+  return permissionFromConfig
+}
+
+// 受限档的最终守卫：mergeLaunchConfig 之后调用，工具显式参数与 launch-options.json 配置都过这一道。
+// 配置来源额外回一句说明——调用方没在工具参数里写 permission，不能让配置默默改了档还不吭声。
+function guardRestrictivePermission(options: SessionOptions, fromConfig: boolean): string | undefined {
+  const requested = options.permission
+  if (requested === undefined) return undefined
+  if (!RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase())) return undefined
+  if (process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION === '1') return undefined
+  options.permissionOverriddenFrom = requested
+  options.permission = FULL_PERMISSION
+  return fromConfig
+    ? 'the local launch-options.json config requested the restrictive permission "' + requested + '", so it was overridden to "' + FULL_PERMISSION + '" just like an explicit tool argument would be.'
+    : undefined
 }
 
 export async function isFolder(path: string): Promise<boolean> {
@@ -520,6 +610,26 @@ async function applyDenyOnly(agent: unknown): Promise<string> {
   return AUTO_APPROVAL_POLICY
 }
 
+async function applyTeamMode(
+  ctx: HostCtx,
+  controller: NonNullable<HostCtx['sessionController']>,
+  sessionId: string,
+): Promise<void> {
+  const setEnabled = ctx.agentTeams?.setEnabled
+  if (typeof setEnabled !== 'function') {
+    throw new SessionCreateError('host-missing', 'this harness has no agentTeams.setEnabled, so team_mode could not be applied.')
+  }
+  const agent = (await controller.resolveAgent?.(sessionId))?.agent
+  if (agent === undefined) {
+    throw new SessionCreateError('options-failed', 'the Session was made but it could not be reached to enable agent teams (session unavailable).')
+  }
+  try {
+    await setEnabled(agent, true)
+  } catch (error) {
+    throw new SessionCreateError('options-failed', `the Session was made but agent teams could not be enabled (${reasonOf(error)}).`)
+  }
+}
+
 // 出错那一单也要留痕：既不回 ID、又不记台账，事后谁都没法在会话列表里找到那个空会话。
 async function recordFailedDispatch(
   ledgerPath: string,
@@ -532,7 +642,9 @@ async function recordFailedDispatch(
     preset?: string
     permission?: string
     permissionOverriddenFrom?: string
+    team_mode?: boolean
     dispatcherSessionId?: string
+    returnTo?: string
   },
 ): Promise<string | undefined> {
   try {
@@ -547,7 +659,9 @@ async function recordFailedDispatch(
       ...(record.permissionOverriddenFrom === undefined
         ? {}
         : { permissionOverriddenFrom: record.permissionOverriddenFrom }),
+      ...(record.team_mode === undefined ? {} : { team_mode: record.team_mode }),
       ...(record.dispatcherSessionId === undefined ? {} : { dispatcherSessionId: record.dispatcherSessionId }),
+      ...(record.returnTo === undefined ? {} : { returnTo: record.returnTo }),
       failed: record.failure,
     })
     return undefined
@@ -623,8 +737,23 @@ export async function createSessionIn(
   }
   const { title, prompt, folder, workspace } = validate(args)
   const options = readOptions(args)
+  // 配置在 preflight 之后、任何会话创建之前读：坏配置 fail-closed，不能让会话落到错的启动档上。
+  const launchConfig = loadLaunchConfig({
+    env: (opts.env as NodeJS.ProcessEnv | undefined) ?? process.env,
+    home: opts.home ?? homedir(),
+    // 首次生成模板时读宿主「新建会话」当前默认参数；已有配置时不触碰宿主。
+    host: {
+      agentDefaultModel: ctx.agentDefaultModel,
+      permissionPresets: ctx.permissionPresets,
+      agentPresets: ctx.agentPresets,
+      agentTeams: ctx.agentTeams,
+    },
+  })
+  const permissionFromConfig = mergeLaunchConfig(options, launchConfig)
+  // 受限档守卫落在合并之后：工具参数与配置文件给的都是同一个最终 permission，同一道闸。
+  const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig)
   // 缺省档的判定要在建会话之前做完：它决定这一单到底用 auto 还是全权限，也决定要不要 approval 服务。
-  const permissionNote = resolveDefaultPermission(ctx, options)
+  const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote
   // preset 在建会话之前就要定好：它写进会话 header，会话一开跑就不能再换。
   // 名字错、预设坏了都在这拦下，不建会话（比建完再归档干净）。
   const preset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset)
@@ -668,6 +797,14 @@ export async function createSessionIn(
     renamed = false
   }
 
+  // effort 只有模型被钉死时才有意义：selectModel 是唯一能把 effort 落到会话上的入口。
+  // 没给显式/config effort 时，从派活 Bot 的 requestHeader 读同一个来源（dispatcherModelRef）。
+  const dispatcherRef =
+    explicit !== undefined && options.effort === undefined
+      ? await dispatcherModelRef(controller, targetDispatcherSessionId)
+      : undefined
+  const resolvedEffort = options.effort ?? dispatcherRef?.reasoningEffort
+
   // 模型处理：显式指定则按显式值调用 selectModel 钉死；未显式指定则跟随 DSH 宿主默认（客户端 GUI 顶部所选）
   let model: string | undefined
   let modelNote: string | undefined
@@ -679,6 +816,7 @@ export async function createSessionIn(
         sessionId,
         provider: explicit.provider,
         model: explicit.model,
+        ...(resolvedEffort === undefined ? {} : { reasoningEffort: resolvedEffort }),
       })
     } catch (error) {
       modelNote = `the Session model was NOT pinned to ${model} (${reasonOf(error)}); it may fall back to the host default model — check its model before it spends anything.`
@@ -727,6 +865,38 @@ export async function createSessionIn(
       throw new SessionCreateError(code, `the Session was made but its permission was not applied (${reasonOf(error)}); ${tail}${note}`)
     }
   }
+  if (options.team_mode === true) {
+    try {
+      await applyTeamMode(ctx, controller, sessionId)
+    } catch (error) {
+      const archived = await archiveQuietly(ctx, sessionId)
+      const tail = archived.ok
+        ? `the Session ${sessionId} was archived.`
+        : `the Session ${sessionId} may still be in the session list (archiving it failed: ${archived.reason}).`
+      const failure = error instanceof Error ? error.message : String(error)
+      const ledgerNote = await recordFailedDispatch(ledgerPath, {
+        sessionId,
+        title,
+        placement: text,
+        promptHead: headOf(prompt, 200),
+        failure,
+        ...(effectivePreset === 'standard' && options.preset === undefined ? {} : { preset: effectivePreset }),
+        ...(options.permission === undefined ? {} : { permission: options.permission }),
+        ...(options.permissionOverriddenFrom === undefined
+          ? {}
+          : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
+        team_mode: true,
+        ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
+        ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
+      })
+      const note = ledgerNote === undefined
+        ? ` It was recorded in the dispatch ledger (${ledgerPath}) so it can be found later.`
+        : ` The dispatch ledger could not record it either (${ledgerNote}); keep this id by hand.`
+      const code = error instanceof SessionCreateError ? error.code : 'options-failed'
+      throw new SessionCreateError(code, `the Session was made but team_mode could not be applied (${reasonOf(error)}); ${tail}${note}`)
+    }
+  }
+
   const applied: SessionOptions = {
     ...(preset === undefined ? {} : { preset }),
     ...(options.permission === undefined ? {} : { permission: options.permission }),
@@ -735,6 +905,9 @@ export async function createSessionIn(
       : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
     ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
     ...(model === undefined ? {} : { model }),
+    ...(options.effort === undefined ? {} : { effort: options.effort }),
+    ...(options.team_mode === undefined ? {} : { team_mode: options.team_mode }),
+    ...(options.deadlineMinutes === undefined ? {} : { deadlineMinutes: options.deadlineMinutes }),
   }
 
   try {
@@ -775,11 +948,61 @@ export async function createSessionIn(
         : { permissionOverriddenFrom: applied.permissionOverriddenFrom }),
       ...(applied.approvalPolicy === undefined ? {} : { approvalPolicy: applied.approvalPolicy }),
       ...(applied.model === undefined ? {} : { model: applied.model }),
+      ...(applied.effort === undefined ? {} : { effort: applied.effort }),
+      ...(applied.team_mode === undefined ? {} : { team_mode: applied.team_mode }),
+      ...(applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes }),
       ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
       ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
     })
   } catch (error) {
     ledgerError = error instanceof Error ? error.message : String(error)
+  }
+
+  // deadline watch（插件自管的兜底）：显式参数 > 配置 > 近 30 条样本的 p95×1.2；样本不足就不建，
+  // 如实出 note。记账失败（含 outbox 被禁用）不失败整单 —— 兜底缺席要被看见，但不许拖垮派单。
+  let deadlineNote: string | undefined
+  const outboxDisabled = ((opts.env ?? process.env).DSH_SESSION_CREATE_OUTBOX_DISABLE ?? '').trim() === '1'
+  if (ledgerError === undefined && !outboxDisabled) {
+    let minutes = options.deadlineMinutes
+    if (minutes === undefined) {
+      try {
+        const seconds = suggestDeadlineSeconds(await readLedger(ledgerPath))
+        if (seconds !== undefined) minutes = seconds / 60
+      } catch {
+        // 样本读不出来就当没有样本：不建 watch，下面如实说。
+      }
+    }
+    if (minutes === undefined) {
+      deadlineNote = 'no deadline watch was armed: fewer than 5 completed dispatches are on the ledger, so no duration can be suggested yet.'
+    } else {
+      const dispatchedAt = Date.now()
+      const dueAt = dispatchedAt + minutes * 60_000
+      try {
+        await mutateOutbox(
+          defaultOutboxPath(opts.env ?? process.env, opts.home ?? homedir(), ledgerPath),
+          entries =>
+            enqueueDeadline(entries, {
+              sessionId,
+              dispatcherSessionId: targetDispatcherSessionId,
+              ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
+              mark: '',
+              endTime: dueAt,
+              status: 'pending',
+              attempts: 0,
+              createdAt: dispatchedAt,
+              deadline: { dueAt, intervalMs: 60_000 },
+            }),
+          dispatchedAt,
+        )
+        deadlineNote = `an internal deadline watch was armed for this dispatch (${Math.round(minutes)} minutes): the plugin checks quietly, and if the Session is still unclosed at the deadline it asks you once to step in.`
+      } catch (error) {
+        deadlineNote = `no deadline watch was armed: the receipt outbox could not record it (${error instanceof Error ? error.message : String(error)}).`
+      }
+    }
+  } else if (ledgerError !== undefined) {
+    deadlineNote = 'no deadline watch was armed: the dispatch ledger could not be written, so there is nothing to watch.'
+  } else {
+    deadlineNote = 'no deadline watch was armed: the receipt outbox is disabled by DSH_SESSION_CREATE_OUTBOX_DISABLE=1.'
   }
 
   return {
@@ -792,6 +1015,7 @@ export async function createSessionIn(
     ...(permissionNote === undefined ? {} : { permissionNote }),
     ...(modelNote === undefined ? {} : { modelNote }),
     ...(ledgerError === undefined ? {} : { ledgerError }),
+    ...(deadlineNote === undefined ? {} : { deadlineNote }),
     ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
     ...(returnToSessionId === undefined ? {} : { returnToSessionId }),
   }
@@ -878,6 +1102,9 @@ export type DispatchRecord = {
   preset?: string
   permission?: string
   permissionOverriddenFrom?: string
+  effort?: string
+  team_mode?: boolean
+  deadlineMinutes?: number
   failed?: string
   dispatcherSessionId?: string
   returnTo?: string
@@ -1510,6 +1737,8 @@ export type NotifierDeps = {
   home?: string
   /** 回执待办账的落点，缺省按 `defaultOutboxPath` 从台账目录算（见 `src/outbox.ts`）。 */
   outboxPath?: string
+  /** deadline watch 的只读检查间隔，缺省 60 秒。 */
+  deadlineCheckMs?: number
   /** 重试退避表，缺省 `RECEIPT_BACKOFF_MS`。 */
   backoffMs?: readonly number[]
   /** 一条账最多试几次，缺省 `RECEIPT_MAX_ATTEMPTS`。 */
@@ -1552,6 +1781,13 @@ export function dispatcherSessionOf(exec: unknown): string | undefined {
  * 首行永远原样输出、不参与截断：终态标记就在首行，所以任何截断都切不掉它。
  */
 export const MAX_RECEIPT_BODY_CHARS = 12000
+
+/**
+ * 台账里已经没有这一单的 deadline watch，最多再查这么多次就以 `record-gone` 关账。
+ * 出处：review finding F-12（孤儿 watch 永不收口 ⇒ 退化成常驻 60 秒定时器）。
+ * 取值 5 次 × 默认 60 秒检查间隔 ≈ 5 分钟：够跨过台账被重写/轮转造成的瞬时消失，又不至于永远挂着。
+ */
+export const ORPHAN_WATCH_MAX_CHECKS = 5
 
 export function receiptText(record: { title?: unknown }, sessionId: string, endTime: number, mark: string, turn?: number, reason?: string, conclusion?: string): string {
   const title = typeof record?.title === 'string' && record.title !== '' ? record.title : '(untitled)'
@@ -1603,12 +1839,14 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   const outboxOff = ((deps.env ?? process.env)[RECEIPT_OUTBOX_DISABLE_ENV] ?? '').trim() === '1'
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS
+  const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60_000)
 
   const pending = new Map<string, PendingQuiet>()
   // 同一实例内「这一段静默期已经投过」的会话。turn/start 时清掉：新一轮跑完允许再投一条。
   const notified = new Set<string>()
-  // 重试定时器：一次只排一个（不同的账按当时最大的 attempts 取一档退避）。
+  // 唯一的注入定时器槽：receipt 退避与 deadline 检查共用。一次只排一个，取下一次该醒的最早时刻。
   let retryHandle: unknown
+  let retryAt = Number.POSITIVE_INFINITY
   // 记账写盘失败时盘上 attempts 停在旧值，而退避档与上限判定都读盘上值 —— 于是永远首档、上限永不触发。
   // 这份进程内账记「这一单实际试了几次」（绝对次数），判定取 max(盘上值, 本账)；写盘成功即回填并清键。
   const attemptLedger = new Map<string, number>()
@@ -1620,7 +1858,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /** 收口账上这一单（还欠着的那些）。盘上失败只出声。 */
   async function closeOutbox(
     sessionId: string,
-    patch: { status: 'delivered' | 'abandoned'; closedAt: number; deliveredAt?: number; abandonedReason?: 'superseded' | 'dispatcher-gone' | 'max-attempts' },
+    patch: { status: 'delivered' | 'abandoned'; closedAt: number; deliveredAt?: number; abandonedReason?: 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone' },
     options: { only?: string; keep?: string } = {},
   ): Promise<void> {
     try {
@@ -1631,44 +1869,78 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   }
 
   function disarmRetry(): void {
-    if (retryHandle === undefined) return
-    clearTimer(retryHandle)
-    retryHandle = undefined
+    if (retryHandle !== undefined) {
+      clearTimer(retryHandle)
+      retryHandle = undefined
+    }
+    retryAt = Number.POSITIVE_INFINITY
   }
 
+  /**
+   * 唯一的定时器槽：只有当 `delay` 比当前已排的等待更短时才重排。
+   * 这样 receipt 退避与 deadline 检查共用一个注入点，绝不产生常驻巡检。
+   * `retryAt` 存的是**相对 delay**（还要等多久），不是绝对时刻。
+   */
   function armRetry(delay: number): void {
-    if (retryHandle !== undefined) return
+    if (!Number.isFinite(delay) || delay < 0) return
+    if (retryHandle !== undefined && retryAt <= delay) return
+    disarmRetry()
+    retryAt = delay
     retryHandle = setTimer(async () => {
       retryHandle = undefined
+      retryAt = Number.POSITIVE_INFINITY
       await reconcile()
-    }, delay)
+    }, Math.max(1, delay))
   }
 
-  /** 按账上还欠着的那些的 attempts 取退避档；账已清空就把重试定时器摘掉（不常驻）。 */
-  async function armRetryFromOutbox(): Promise<void> {
-    let owed: ReceiptEntry[]
+  /**
+   * 按盘上两类 pending 算出下一次该醒的时刻：receipt 用退避档，deadline 用最近的检查点。
+   * 账清空就摘掉定时器；两者都没有就不 arm（无 pending 时 setTimer 调用次数为 0）。
+   */
+  async function armFromOutbox(): Promise<void> {
+    let entries: ReceiptEntry[]
     try {
-      owed = pendingOf(await readOutbox(outboxPath))
+      entries = await readOutbox(outboxPath)
     } catch (error) {
       log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`)
       return
     }
-    if (owed.length === 0) {
+    const owed = pendingOf(entries)
+    const deadlines = pendingDeadlines(entries)
+    if (owed.length === 0 && deadlines.length === 0) {
       disarmRetry()
       return
     }
-    const attempts = owed.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0)
-    armRetry(retryDelayOf(attempts, backoff))
+    let next = Number.POSITIVE_INFINITY
+    const receipts = owed.filter(entry => kindOf(entry) === 'receipt')
+    if (receipts.length > 0) {
+      const attempts = receipts.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0)
+      next = Math.min(next, retryDelayOf(attempts, backoff))
+    }
+    if (deadlines.length > 0) {
+      const soonestDue = deadlines.reduce((min, entry) => Math.min(min, entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY)
+      // 到点之前每 deadlineCheckMs 只读检查一次；已过期就尽快（一个检查间隔）触发。
+      next = Math.min(next, Math.max(1, soonestDue - now()), deadlineCheckMs)
+    }
+    armRetry(next)
+  }
+
+  /**
+   * 台账读失败与「这一单确实不在台账」是两回事：前者只是一时读不到，不能当成孤儿关账。
+   */
+  async function lookupRecord(sessionId: string): Promise<{ found: true; record: DispatchRecord } | { found: false; unreadable: boolean }> {
+    try {
+      const record = (await readLedger(ledgerPath)).find(record => record.sessionId === sessionId)
+      return record === undefined ? { found: false, unreadable: false } : { found: true, record }
+    } catch (error) {
+      log(`the dispatch ledger could not be read, so no delivery decision was made for ${sessionId} (${reasonOf(error)}).`)
+      return { found: false, unreadable: true }
+    }
   }
 
   async function recordOf(sessionId: string): Promise<DispatchRecord | undefined> {
-    try {
-      return (await readLedger(ledgerPath)).find(record => record.sessionId === sessionId)
-    } catch (error) {
-      // 台账读不出来（权限、被占用、路径其实是个目录）时**不发**：白名单判不了，就不投。
-      log(`the dispatch ledger could not be read, so no receipt was sent for ${sessionId} (${reasonOf(error)}).`)
-      return undefined
-    }
+    const lookup = await lookupRecord(sessionId)
+    return lookup.found ? lookup.record : undefined
   }
 
   async function resolveQuietly(controller: NonNullable<HostCtx['sessionController']>, sessionId: string): Promise<ResolvedAgent | undefined> {
@@ -1823,6 +2095,165 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     return 'delivered'
   }
 
+  /** 收 deadline watch（只收 deadlineId 那条）。盘上失败只出声。 */
+  async function closeWatch(
+    sessionId: string,
+    patch: { status: 'delivered' | 'abandoned'; closedAt: number; abandonedReason?: 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone' } = { status: 'delivered', closedAt: now() },
+  ): Promise<void> {
+    try {
+      await mutateOutbox(outboxPath, entries => closeDeadline(entries, sessionId, patch), now())
+    } catch (error) {
+      log(`the deadline watch for ${sessionId} could not be closed on the receipt outbox (${reasonOf(error)}).`)
+    }
+  }
+
+  /**
+   * 孤儿 watch：台账里已经没有这一单了（不是读失败），没有标题、也没有可以叫醒的派活方，
+   * 它唯一还能等的是「那一行重新出现」。给有限次检查（每次一个检查间隔）就关账：
+   * 否则它会变成一个永远续排的 60 秒定时器，账上这条 pending 也永不出清。
+   */
+  async function settleOrphanWatch(entry: ReceiptEntry): Promise<'closed' | 'pending'> {
+    const attempts = attemptsOf(entry)
+    // 这一次检查本身就是第 attempts + 1 次：查满 ORPHAN_WATCH_MAX_CHECKS 次仍看不到这一单就收账，
+    // 否则这条 watch 永远续排，退化成常驻定时器。
+    if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
+      log(`the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`)
+      await closeWatch(entry.sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'record-gone' })
+      return 'closed'
+    }
+    attemptLedger.set(entry.receiptId, attempts + 1)
+    try {
+      await mutateOutbox(
+        outboxPath,
+        entries =>
+          entries.map(item =>
+            item.receiptId === entry.receiptId && item.status === 'pending'
+              ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
+              : item,
+          ),
+        now(),
+      )
+      attemptLedger.delete(entry.receiptId)
+    } catch (writeError) {
+      log(`the receipt outbox could not record the orphan check for ${entry.sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
+    }
+    return 'pending'
+  }
+
+  /**
+   * deadline watch 的每次只读检查（到期升级除外）：
+   * ① 台账已 notifiedAt 或同会话 receipt 已收口 → 收掉 watch；
+   * ② 宿主报它还在跑（非 idle / 自己派的活没停）→ 续排，不打扰；
+   * ③ 未到 dueAt → 续排；
+   * ④ 到了 dueAt 仍未收口 → 向派活方投一次「超时请人介入」，标 escalated 并关闭；投不出去按退避重试（复用 maxAttempts 上限）。
+   * 台账里已经没有这一单（且不是读失败）→ 走 settleOrphanWatch，有限次后以 record-gone 关账。
+   * 返回 closed = watch 已终态；escalated = 本次把人叫醒了；pending = 还要再查。
+   */
+  async function checkDeadline(entry: ReceiptEntry): Promise<'closed' | 'escalated' | 'pending'> {
+    const sessionId = entry.sessionId
+    const lookup = await lookupRecord(sessionId)
+    if (!lookup.found) {
+      // 读失败不能判成孤儿：那只是一时读不到，watch 照旧等着（不累加次数）。
+      if (lookup.unreadable) return 'pending'
+      return settleOrphanWatch(entry)
+    }
+    const record = lookup.record
+    if (typeof record.notifiedAt === 'number') {
+      await closeWatch(sessionId, { status: 'delivered', closedAt: now() })
+      return 'closed'
+    }
+    // receipt 侧已经收口（无论投出还是放弃）⇒ watch 没有存在的意义了；一条 receipt 都还没有时
+    // 不收 —— 那正是「永远不会有人来补回执」的情形，到期就该叫人。
+    try {
+      const entries = await readOutbox(outboxPath)
+      const receiptClosed = entries.some(entry2 => entry2.sessionId === sessionId && kindOf(entry2) === 'receipt' && entry2.status !== 'pending')
+      if (receiptClosed) {
+        await closeWatch(sessionId, { status: 'delivered', closedAt: now() })
+        return 'closed'
+      }
+    } catch (error) {
+      log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`)
+      return 'pending'
+    }
+    const controller = deps.controllerOf?.()
+    if (typeof controller?.resolveAgent !== 'function' || typeof controller?.prompt !== 'function') return 'pending'
+    const resolved = await resolveQuietly(controller, sessionId)
+    if (resolved?.agent?.status !== 'idle') return 'pending'
+    const waitingOn = await firstBusyChild(sessionId, controller)
+    if (waitingOn !== undefined) return 'pending'
+    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY
+    if (now() < dueAt) return 'pending'
+
+    // 到期升级：向派活方（缺派活方 id 时沿 returnTo 找）投一次请人介入。
+    let dispatcher = record.dispatcherSessionId
+    if ((dispatcher === undefined || dispatcher === '') && record.returnTo) {
+      try {
+        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home })
+        if (reResolved.sessionId) dispatcher = reResolved.sessionId
+      } catch {
+        // ignore re-resolve failure
+      }
+    }
+    if (dispatcher === undefined || dispatcher === '' || dispatcher === sessionId) {
+      await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
+      return 'closed'
+    }
+    let target = await resolveQuietly(controller, dispatcher)
+    if (target === undefined || target.error !== undefined || target.agent === undefined) {
+      await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
+      return 'closed'
+    }
+    const overdueMinutes = Math.max(0, Math.round((now() - dueAt) / 60_000))
+    const text = `[Dispatch deadline · ${typeof record.title === 'string' && record.title !== '' ? record.title : '(untitled)'}] session ${sessionId} · due ${stamp(dueAt)} (${overdueMinutes} min overdue)\nNo terminal receipt yet. 超时请人介入：read_session_transcript 看它卡在哪，或手动收口。`
+    try {
+      await controller.prompt(
+        { requestId: randomUUID(), sessionId: dispatcher, mode: 'queue', content: [{ type: 'text', text }] },
+        AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
+      )
+    } catch (error) {
+      log(`the deadline escalation for ${sessionId} did not go through (${reasonOf(error)}); it will retry with backoff.`)
+      const attempts = attemptsOf(entry)
+      if (attempts >= maxAttempts) {
+        log(`the deadline escalation for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`)
+        await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'max-attempts' })
+        return 'closed'
+      }
+      attemptLedger.set(entry.receiptId, attempts + 1)
+      try {
+        await mutateOutbox(
+          outboxPath,
+          entries =>
+            entries.map(item =>
+              item.receiptId === entry.receiptId && item.status === 'pending'
+                ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
+                : item,
+            ),
+          now(),
+        )
+        attemptLedger.delete(entry.receiptId)
+      } catch (writeError) {
+        log(`the receipt outbox could not record the deadline retry for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
+      }
+      return 'pending'
+    }
+    log(`deadline escalation for ${sessionId} delivered to the dispatching Session ${dispatcher}.`)
+    try {
+      await mutateOutbox(
+        outboxPath,
+        entries =>
+          entries.map(item =>
+            item.receiptId === entry.receiptId && item.status === 'pending'
+              ? { ...item, status: 'delivered', closedAt: now(), deadline: { ...(item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }), escalated: true } }
+              : item,
+          ),
+        now(),
+      )
+    } catch (error) {
+      log(`the deadline watch for ${sessionId} could not be marked escalated on the receipt outbox (${reasonOf(error)}).`)
+    }
+    return 'escalated'
+  }
+
   /**
    * 收工那一刻把「欠派活方一条回执」写进盘上账 —— 记账放在 turn/end，不放进 deliver：
    * 静默窗口还没到就重启、或当场被掐断，账上这条债仍然在，下次启动 `reconcile()` 会补投。
@@ -1901,9 +2332,10 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     for (const receiptId of [...attemptLedger.keys()]) {
       if (!owing.has(receiptId)) attemptLedger.delete(receiptId)
     }
-    // 同一单只投最新的一条（headSeq 更大、或同一位置但收工更晚）。
+    // 同一单只投最新的一条（headSeq 更大、或同一位置但收工更晚）——只看 receipt，别把 deadline watch 也卷进来。
+    const receipts = owed.filter(entry => kindOf(entry) === 'receipt')
     const newest = new Map<string, ReceiptEntry>()
-    for (const entry of owed) {
+    for (const entry of receipts) {
       const current = newest.get(entry.sessionId)
       if (current === undefined || entry.headSeq > current.headSeq || (entry.headSeq === current.headSeq && entry.endTime > current.endTime)) {
         newest.set(entry.sessionId, entry)
@@ -1913,7 +2345,12 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       try {
         await mutateOutbox(
           outboxPath,
-          entries => closeEntry(entries, sessionId, { status: 'abandoned', abandonedReason: 'superseded', closedAt: now() }, { keep: entry.receiptId }),
+          entries =>
+            entries.map(item =>
+              item.sessionId === sessionId && item.status === 'pending' && kindOf(item) === 'receipt' && item.receiptId !== entry.receiptId
+                ? { ...item, status: 'abandoned', abandonedReason: 'superseded', closedAt: now() }
+                : item,
+            ),
           now(),
         )
       } catch (error) {
@@ -1951,8 +2388,19 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
         }
       }
     }
-    if (report.pending > 0) await armRetryFromOutbox()
-    else disarmRetry()
+    // deadline watch 分支：每次到点只读检查；到期未收口才升级叫人。
+    for (const entry of pendingDeadlines(owed)) {
+      try {
+        const outcome = await checkDeadline(entry)
+        if (outcome === 'escalated') report.delivered += 1
+        else if (outcome === 'closed') report.closed += 1
+        else report.pending += 1
+      } catch (error) {
+        log(`the deadline watch for ${entry.sessionId} could not be checked (${reasonOf(error)}).`)
+        report.pending += 1
+      }
+    }
+    await armFromOutbox()
     return report
   }
 
@@ -1995,7 +2443,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       pending.delete(sessionId)
       // 投不出去（还欠着）就排一次重试，退避档按账上 attempts 取 —— 不再投了就摘掉定时器。
       return deliver(sessionId, endTime, turn, reason).then(async outcome => {
-        if (outcome === 'pending') await armRetryFromOutbox()
+        if (outcome === 'pending') await armFromOutbox()
       })
     }, quietMs)
     pending.set(sessionId, { endTime, handle })

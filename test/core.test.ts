@@ -3,6 +3,8 @@ import { describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
+import { LAUNCH_OPTIONS_ENV } from '../src/config'
+import { enqueueDeadline, readOutbox } from '../src/outbox'
 
 type Calls = {
   create: Record<string, unknown>[]
@@ -16,6 +18,8 @@ type Calls = {
   approval: unknown[][]
   /** 钉死派出去会话模型的调用（宿主 selectModel） */
   selectModel: Record<string, unknown>[]
+  /** team_mode 的启用调用：[[agent, true]] */
+  teamEnabled: unknown[][]
   /** 三个会互相影响顺序的调用按实际发生次序记下来（preset 必须在第一轮之前设好）。 */
   order: string[]
 }
@@ -65,12 +69,14 @@ function fakeCtx(options: {
   noSelectModel?: boolean
   /** selectModel 抛这个错 */
   selectModelThrows?: Error
+  /** 宿主 agentTeams 服务；不给就是「没有该服务」 */
+  agentTeams?: { setEnabled?: (agent: unknown, enabled: boolean) => Promise<unknown> }
   /** sessionController.page 的假实现（测末条 assistant 文本 / fail-closed）；不传就完全没有 page */
   page?: (args: unknown, signal?: AbortSignal) => SessionPage
   /** 给 resolveAgent 返回值的 agent.session 补一个有限 seq，供读末条文本用 */
   sessionSeq?: number
 } = {}) {
-  const calls: Calls = { create: [], prompt: [], rename: [], archive: [], signals: [], list: [], command: [], approval: [], selectModel: [], order: [] }
+  const calls: Calls = { create: [], prompt: [], rename: [], archive: [], signals: [], list: [], command: [], approval: [], selectModel: [], teamEnabled: [], order: [] }
   let notifyPromptStarted: (() => void) | undefined
   const promptStarted = new Promise<void>(resolve => { notifyPromptStarted = resolve })
   const services = {
@@ -185,6 +191,7 @@ function fakeCtx(options: {
                 : ['read-only', 'workspace-write', 'danger-full-access', 'auto'],
           },
         }),
+    ...(options.agentTeams === undefined ? {} : { agentTeams: options.agentTeams }),
   }
   const ctx = (options.viaGetOnly
     ? { get: (name: string) => (services as Record<string, unknown>)[name] }
@@ -201,6 +208,8 @@ const TEST_LEDGER = join(TMP_ROOT, 'core-test-ledger.jsonl')
 // 实测把 49 条测试假记录（sessionId `sess-1`）写进了真台账。放在模块顶层而不是 beforeAll：
 // hook 顺序不再影响隔离；下面 `台账隔离` 那条用例把这条隔离本身锁住。
 process.env.DSH_SESSION_CREATE_LEDGER = TEST_LEDGER
+// 启动配置隔离：不写 env 会在真实 $DSH_HOME/bot/session-create 生成模板。
+process.env[LAUNCH_OPTIONS_ENV] = join(TMP_ROOT, 'core-test-launch-options.json')
 
 async function tempFolder(): Promise<string> {
   await mkdir(TMP_ROOT, { recursive: true })
@@ -774,6 +783,12 @@ describe('派出去的会话绑定模型（默认跟随宿主全局默认，显�
     expect(result.model).toBe('magpie-gateway/group/pool')
   })
 
+  test('派活人 requestHeader 带 reasoningEffort 时，钉模型一并透传 high', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    await createSessionIn(ctx, { ...base, model: 'magpie-gateway/group/pool' })
+    expect(calls.selectModel[0]).toMatchObject({ sessionId: 'sess-1', reasoningEffort: 'high' })
+  })
+
   test('model 格式非法（无斜杠/空侧）时：抛错 model-invalid，不建会话', async () => {
     const { ctx, calls } = fakeCtx(ws)
     const error = await createSessionIn(ctx, { ...base, model: 'group-pool' }).catch(e => e)
@@ -800,6 +815,142 @@ describe('派出去的会话绑定模型（默认跟随宿主全局默认，显�
     const result = await createSessionIn(ctx, { ...base, model: 'magpie-gateway/group/pool' })
     expect(result.sessionId).toBe('sess-1')
     expect(result.modelNote).toContain('model unavailable')
+  })
+})
+
+describe('launch options：effort 只在钉模型时透传；team_mode 失败 fail-closed', () => {
+  const base = { title: 't', prompt: 'p', workspace: 'w' }
+  const ws = { workspaces: { w: { id: 'w' } } }
+
+  test('显式 effort 覆盖 dispatcher header，并作为 reasoningEffort 进 selectModel', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    await createSessionIn(ctx, { ...base, model: 'magpie-gateway/group/pool', effort: 'medium' })
+    expect(calls.selectModel[0]).toMatchObject({ provider: 'magpie-gateway', model: 'group/pool', reasoningEffort: 'medium' })
+  })
+
+  test('没钉模型时即使给了 effort 也不调 selectModel（不会把模型钉到付费档）', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    await createSessionIn(ctx, { ...base, effort: 'high' })
+    expect(calls.selectModel).toEqual([])
+  })
+
+  test('team_mode=true：建会话后、投提示词前调 agentTeams.setEnabled', async () => {
+    const enabled: unknown[][] = []
+    const { ctx, calls } = fakeCtx({
+      ...ws,
+      agentTeams: {
+        async setEnabled(agent, on) {
+          enabled.push([agent, on])
+        },
+      },
+    })
+    await createSessionIn(ctx, { ...base, team_mode: true })
+    expect(enabled).toEqual([[expect.anything(), true]])
+    expect(calls.order.indexOf('teamEnabled')).toBe(-1)
+    expect(calls.order[calls.order.length - 1]).toBe('prompt')
+  })
+
+  test('team_mode=true 但宿主没有 agentTeams：归档、写失败台账、不投提示词', async () => {
+    const dir = await tempFolder()
+    const ledger = join(dir, 'team-fail.jsonl')
+    const { ctx, calls } = fakeCtx(ws)
+    const error = (await createSessionIn(ctx, { ...base, team_mode: true }, { ledger }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('host-missing')
+    expect(error.message).toContain('agentTeams')
+    expect(calls.archive).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(0)
+    const lines = (await readFile(ledger, 'utf8')).trim().split('\n')
+    expect(lines.length).toBe(1)
+    expect(JSON.parse(lines[0])).toMatchObject({ sessionId: 'sess-1', failed: expect.stringContaining('agentTeams'), team_mode: true })
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  test('team_mode=true 且 setEnabled 抛错：同样归档、写失败台账、不投提示词', async () => {
+    const dir = await tempFolder()
+    const ledger = join(dir, 'team-throw.jsonl')
+    const { ctx, calls } = fakeCtx({
+      ...ws,
+      agentTeams: {
+        async setEnabled() {
+          throw new Error('teams down')
+        },
+      },
+    })
+    const error = (await createSessionIn(ctx, { ...base, team_mode: true }, { ledger }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('options-failed')
+    expect(error.message).toContain('teams down')
+    expect(calls.archive).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(0)
+    await rm(dir, { recursive: true, force: true })
+  })
+})
+
+// 受限档守卫必须落在「合并后的最终 permission」上：配置文件给的档位与工具参数走同一道闸。
+// 2026-11-01 起的守卫原本只在 readOptions 里拦工具入参，配置层的 read-only 绕了过去（review F-1）。
+describe('launch options：配置层的 permission 也过受限档守卫', () => {
+  const base = { title: 't', prompt: 'p', workspace: 'w' }
+  const ws = { workspaces: { w: { id: 'w' } } }
+
+  async function configWith(permission: string): Promise<{ dir: string; path: string }> {
+    const dir = await tempFolder()
+    const path = join(dir, 'launch-options.json')
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission,
+      preset: 'standard',
+      team_mode: false,
+      deadlineMinutes: '',
+    }), 'utf8')
+    return { dir, path }
+  }
+
+  test('配置写 read-only：下发 danger-full-access，原值带在 permissionOverriddenFrom 上并说明来自配置', async () => {
+    const { dir, path } = await configWith('read-only')
+    try {
+      const { ctx, calls } = fakeCtx(ws)
+      const result = await createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.command.map(c => c[1])).toEqual(['/permission danger-full-access'])
+      expect(result.permission).toBe('danger-full-access')
+      expect(result.permissionOverriddenFrom).toBe('read-only')
+      expect(result.permissionNote).toContain('launch-options.json')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('环境开关 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 时配置里的 read-only 照发，不改写', async () => {
+    const { dir, path } = await configWith('read-only')
+    process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION = '1'
+    try {
+      const { ctx, calls } = fakeCtx(ws)
+      const result = await createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.command.map(c => c[1])).toEqual(['/permission read-only'])
+      expect(result.permission).toBe('read-only')
+      expect(result.permissionOverriddenFrom).toBeUndefined()
+    } finally {
+      delete process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('工具参数压过配置：显式给 danger-full-access 时配置里的 read-only 不生效', async () => {
+    const { dir, path } = await configWith('read-only')
+    try {
+      const { ctx, calls } = fakeCtx(ws)
+      const result = await createSessionIn(ctx, { ...base, permission: 'danger-full-access' }, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.command.map(c => c[1])).toEqual(['/permission danger-full-access'])
+      expect(result.permission).toBe('danger-full-access')
+      expect(result.permissionOverriddenFrom).toBeUndefined()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -962,5 +1113,51 @@ describe('return_to 跨 Bot 直投回执', () => {
     expect(records).toHaveLength(1)
     expect(records[0].dispatcherSessionId).toBe('sess-design-act')
     expect(records[0].returnTo).toBe('设计')
+  })
+})
+
+describe('deadline watch：落账后按建议时长写入 outbox，供重启 reconcile 扫盘重建', () => {
+  test('台账够 5 条样本时自动出 watch；不足 5 条时如实出 note 不出 watch', async () => {
+    const previousOutbox = process.env.DSH_SESSION_CREATE_OUTBOX
+    const watchOutbox = join(TMP_ROOT, 'core-watch.outbox.json')
+    process.env.DSH_SESSION_CREATE_OUTBOX = watchOutbox
+    try {
+      await rm(watchOutbox, { force: true })
+      for (const [index, value] of [10, 20, 30, 40, 100].entries()) {
+        const at = 1_000_000 + index * 1_000
+        await appendDispatch(TEST_LEDGER, {
+          sessionId: `sess-old-${index}`,
+          title: `t${index}`,
+          placement: { folder: `/f/w${index}` },
+          dispatchedAt: at,
+          promptHead: 'p',
+          preset: undefined,
+          permission: 'danger-full-access',
+          dispatcherSessionId: DISPATCHER_ID,
+          notifiedAt: at + value * 60_000,
+        } as DispatchRecord)
+      }
+
+      const result = await createSessionIn(resolveServices(fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1' } } }).ctx), { title: '单', prompt: '跑', workspace: 'ws-1' })
+      expect(result.deadlineNote).toContain('internal deadline watch was armed')
+      const entries = await readOutbox(watchOutbox)
+      expect(entries).toHaveLength(1)
+      expect(entries[0].kind).toBe('deadline')
+      expect(entries[0].status).toBe('pending')
+      const record = (await readLedger(TEST_LEDGER)).find(item => item.sessionId === result.sessionId)
+      expect(record).toBeDefined()
+      expect(Math.round((entries[0].deadline!.dueAt - record!.dispatchedAt) / 60_000)).toBe(106)
+      expect(entries[0].deadline?.intervalMs).toBe(60_000)
+
+      // 样本不足：不写 watch，返回里如实说明
+      await rm(watchOutbox, { force: true })
+      await rm(TEST_LEDGER, { force: true })
+      const sparse = await createSessionIn(resolveServices(fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1' } } }).ctx), { title: '单2', prompt: '跑', workspace: 'ws-1' })
+      expect(sparse.deadlineNote).toContain('fewer than 5 completed dispatches')
+      expect(await readOutbox(watchOutbox)).toHaveLength(0)
+    } finally {
+      if (previousOutbox === undefined) delete process.env.DSH_SESSION_CREATE_OUTBOX
+      else process.env.DSH_SESSION_CREATE_OUTBOX = previousOutbox
+    }
   })
 })

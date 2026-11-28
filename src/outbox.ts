@@ -28,8 +28,15 @@ export const RECEIPT_MAX_ATTEMPTS = 40
 export const RECEIPT_RETENTION_MS = 86_400_000
 
 export type ReceiptStatus = 'pending' | 'delivered' | 'abandoned'
-/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts。 */
-export type ReceiptAbandonReason = 'superseded' | 'dispatcher-gone' | 'max-attempts'
+/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts / 台账里已经没有这一单。 */
+export type ReceiptAbandonReason = 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone'
+/** 同一份账里两类待办：完成回执，以及插件自管的 deadline 兜底提醒。 */
+export type OutboxKind = 'receipt' | 'deadline'
+export type DeadlineState = {
+  dueAt: number
+  intervalMs: number
+  escalated?: boolean
+}
 
 /** 一条待办账。`headSeq` 是那一轮终态消息在会话里的事件序号，与 `sessionId` 一起充当去重键。 */
 export type ReceiptEntry = {
@@ -49,6 +56,19 @@ export type ReceiptEntry = {
   deliveredAt?: number
   closedAt?: number
   abandonedReason?: ReceiptAbandonReason
+  /** 老账没有这个字段，按 receipt 解释。 */
+  kind?: OutboxKind
+  deadline?: DeadlineState
+}
+
+/** 老账兼容：缺 kind 就是完成回执。 */
+export function kindOf(entry: ReceiptEntry): OutboxKind {
+  return entry.kind ?? 'receipt'
+}
+
+/** deadline watch 一会话一条：`${sessionId}@deadline`。 */
+export function deadlineIdOf(sessionId: string): string {
+  return `${sessionId}@deadline`
 }
 
 /** 去重键：同一单（会话）同一段终态（消息序号）只记一条。 */
@@ -145,6 +165,42 @@ export function enqueueEntry(entries: ReceiptEntry[], entry: ReceiptEntry): Rece
       ? { ...item, attempts: item.attempts + 1, lastAttemptAt: item.lastAttemptAt ?? entry.createdAt }
       : item,
   )
+}
+
+/** deadline watch 入账。同一会话已有 watch 就保持原时间，不覆盖。 */
+export function enqueueDeadline(
+  entries: ReceiptEntry[],
+  entry: Omit<ReceiptEntry, 'receiptId' | 'kind' | 'headSeq'> & { headSeq?: number },
+): ReceiptEntry[] {
+  const receiptId = deadlineIdOf(entry.sessionId)
+  if (entries.some(item => item.receiptId === receiptId)) return entries
+  return [
+    ...entries,
+    {
+      ...entry,
+      headSeq: entry.headSeq ?? 0,
+      receiptId,
+      kind: 'deadline',
+    },
+  ]
+}
+
+/** 收口 deadline watch：正常回执到达、会话已关闭、或人工介入提醒已投一次之后调用。 */
+export function closeDeadline(
+  entries: ReceiptEntry[],
+  sessionId: string,
+  patch: { status: 'delivered' | 'abandoned'; closedAt: number; abandonedReason?: ReceiptAbandonReason },
+): ReceiptEntry[] {
+  const receiptId = deadlineIdOf(sessionId)
+  return entries.map(entry => {
+    if (entry.receiptId !== receiptId || entry.kind !== 'deadline' || entry.status !== 'pending') return entry
+    return { ...entry, ...patch }
+  })
+}
+
+/** 只看 deadline watch。不传 sessionId 就是全部。 */
+export function pendingDeadlines(entries: ReceiptEntry[], sessionId?: string): ReceiptEntry[] {
+  return pendingOf(entries, sessionId).filter(entry => kindOf(entry) === 'deadline' && entry.deadline !== undefined)
 }
 
 /**

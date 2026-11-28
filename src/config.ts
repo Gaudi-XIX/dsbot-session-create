@@ -1,0 +1,204 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { SessionCreateError, sessionCreateDir } from './core'
+
+export const LAUNCH_OPTIONS_ENV = 'DSH_SESSION_CREATE_LAUNCH_OPTIONS'
+export const LAUNCH_OPTIONS_FILE = 'launch-options.json'
+
+export type LaunchConfig = {
+  model: string
+  effort: string
+  permission: string
+  preset: string
+  team_mode: boolean
+  deadlineMinutes: number | ''
+}
+
+export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
+  model: '',
+  effort: '',
+  permission: 'danger-full-access',
+  preset: 'standard',
+  team_mode: false,
+  deadlineMinutes: '',
+}
+
+const CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG))
+
+// 首次生成模板用的「宿主当前默认参数」来源（全部可选、逐字段独立回落）。
+// 证据链见 design.md：agentDefaultModel.currentSelection（dsh-agent-default-model/src/index.ts:67-73）、
+// permissionPresets.defaultPreset / catalog（dsh-permission-presets/src/index.ts:323-324、288）、
+// agentPresets.defaultId（dsh-agent-preset-registry/src/index.ts:81-82）、
+// agentTeams.defaultEnabled（TeamService 运行时属性，config 默认 false）。
+export type HostDefaultsSource = {
+  agentDefaultModel?: { currentSelection?: () => { provider: string; model: string; reasoningEffort?: string } }
+  permissionPresets?: { defaultPreset?: string; catalog?: () => { defaultPreset?: string } }
+  agentPresets?: { defaultId?: string }
+  agentTeams?: { defaultEnabled?: boolean }
+}
+
+type LoadOptions = {
+  env?: NodeJS.ProcessEnv
+  home?: string
+  host?: HostDefaultsSource
+  log?: (message: string) => void
+}
+
+// 读宿主「新建会话」当前默认参数；任何一处拿不到/抛错都只回落该字段，不影响其余字段，更不许让会话创建失败。
+export function hostInitialConfig(host: HostDefaultsSource | undefined): LaunchConfig {
+  const initial: LaunchConfig = { ...DEFAULT_LAUNCH_CONFIG }
+  if (!host) return initial
+  try {
+    const selection = host.agentDefaultModel?.currentSelection?.()
+    if (selection && typeof selection.provider === 'string' && typeof selection.model === 'string'
+      && selection.provider.trim() && selection.model.trim()) {
+      initial.model = `${selection.provider.trim()}/${selection.model.trim()}`
+    }
+    if (selection && typeof selection.reasoningEffort === 'string' && selection.reasoningEffort.trim()) {
+      initial.effort = selection.reasoningEffort.trim()
+    }
+  } catch { /* 回落默认 */ }
+  try {
+    const direct = host.permissionPresets?.defaultPreset
+    const fromGetter = typeof direct === 'string' && direct.trim() ? direct.trim() : undefined
+    const fromCatalog = fromGetter ?? host.permissionPresets?.catalog?.()?.defaultPreset
+    if (typeof fromCatalog === 'string' && fromCatalog.trim()) initial.permission = fromCatalog.trim()
+  } catch { /* 回落默认 */ }
+  try {
+    const defaultId = host.agentPresets?.defaultId
+    if (typeof defaultId === 'string' && defaultId.trim()) initial.preset = defaultId.trim()
+  } catch { /* 回落默认 */ }
+  try {
+    const team = (host.agentTeams as { defaultEnabled?: boolean } | undefined)?.defaultEnabled
+    if (typeof team === 'boolean') initial.team_mode = team
+  } catch { /* 回落默认 */ }
+  return initial
+}
+
+function renderTemplate(config: LaunchConfig): string {
+  const body = JSON.stringify({
+    model: config.model,
+    effort: config.effort,
+    permission: config.permission,
+    preset: config.preset,
+    team_mode: config.team_mode,
+    deadlineMinutes: config.deadlineMinutes,
+  }, null, 2)
+  return `// launch-options.json — session.create 的本地启动选项
+// 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
+// 本文件首次生成时各字段初值取自宿主「新建会话」的当前默认参数；生成后以本文件为准，宿主默认变化不回写。
+//
+// model: 空串＝不钉模型，跟随宿主全局默认；要钉就写 "provider/model"。
+// effort: 空串＝跟随派活 Bot；模型未钉时该值不生效。
+// permission: 权限档，默认 danger-full-access。
+// preset: agent preset，默认 standard。
+// team_mode: true＝建会话后启用 agent teams。
+// deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+${body}
+`
+}
+
+function invalid(message: string): SessionCreateError {
+  return new SessionCreateError('config-invalid', message)
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function validateString(value: unknown, field: string, fallback: string): string {
+  if (typeof value !== 'string') throw invalid(`launch-options.json: ${field} 必须是字符串`)
+  const trimmed = value.trim()
+  return trimmed || fallback
+}
+
+function validateLaunchConfig(value: unknown): LaunchConfig {
+  if (!isPlainObject(value)) throw invalid('launch-options.json: 顶层必须是对象')
+  for (const key of Object.keys(value)) {
+    if (!CONFIG_KEYS.has(key)) throw invalid(`launch-options.json: 未知字段 ${key}`)
+  }
+
+  const model = validateString(value.model, 'model', '')
+  if (model) {
+    const slash = model.indexOf('/')
+    if (slash <= 0 || slash === model.length - 1) {
+      throw invalid('launch-options.json: model 必须是 provider/model')
+    }
+    if (model.slice(0, slash).trim() !== model.slice(0, slash) || model.slice(slash + 1).trim() !== model.slice(slash + 1)) {
+      throw invalid('launch-options.json: model 必须是 provider/model')
+    }
+  }
+
+  const permission = validateString(value.permission, 'permission', DEFAULT_LAUNCH_CONFIG.permission)
+  const preset = validateString(value.preset, 'preset', DEFAULT_LAUNCH_CONFIG.preset)
+  const effort = validateString(value.effort, 'effort', '')
+
+  let teamMode = DEFAULT_LAUNCH_CONFIG.team_mode
+  if (value.team_mode !== undefined) {
+    if (typeof value.team_mode !== 'boolean') throw invalid('launch-options.json: team_mode 必须是布尔值')
+    teamMode = value.team_mode
+  }
+
+  let deadlineMinutes: number | '' = DEFAULT_LAUNCH_CONFIG.deadlineMinutes
+  if (value.deadlineMinutes !== undefined && value.deadlineMinutes !== '') {
+    if (typeof value.deadlineMinutes !== 'number' || !Number.isFinite(value.deadlineMinutes) || value.deadlineMinutes <= 0) {
+      throw invalid('launch-options.json: deadlineMinutes 必须是空串或正有限数')
+    }
+    deadlineMinutes = value.deadlineMinutes
+  }
+
+  return { model, effort, permission, preset, team_mode: teamMode, deadlineMinutes }
+}
+
+function configPath(options: LoadOptions): string {
+  const env = options.env ?? process.env
+  const override = env[LAUNCH_OPTIONS_ENV]?.trim()
+  if (override) return override
+  const home = options.home ?? homedir()
+  return join(sessionCreateDir(env, home), LAUNCH_OPTIONS_FILE)
+}
+
+export function loadLaunchConfig(options: LoadOptions = {}): LaunchConfig {
+  const path = configPath(options)
+  const log = options.log ?? ((message: string) => console.warn(message))
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT') throw invalid(`读取 launch-options.json 失败: ${(error as Error).message}`)
+    // 首次生成：初值读宿主「新建会话」当前默认参数（读不到逐字段回落内置默认）。
+    // 只在写模板这一条路径上发生一次；此后一律以 JSON 文件为单一事实源，宿主默认变化不回写。
+    const initial = hostInitialConfig(options.host)
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, renderTemplate(initial), { encoding: 'utf8', flag: 'wx' })
+      return initial
+    } catch (writeError) {
+      const writeCode = (writeError as NodeJS.ErrnoException).code
+      if (writeCode === 'EEXIST') {
+        try {
+          text = readFileSync(path, 'utf8')
+        } catch (readError) {
+          throw invalid(`读取 launch-options.json 失败: ${(readError as Error).message}`)
+        }
+      } else {
+        log(`launch-options.json 模板写入失败，本次用默认值: ${(writeError as Error).message}`)
+        return { ...DEFAULT_LAUNCH_CONFIG }
+      }
+    }
+  }
+
+  const stripped = text
+    .split(/\r?\n/)
+    .filter(line => !line.trimStart().startsWith('//'))
+    .join('\n')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stripped)
+  } catch (error) {
+    throw invalid(`launch-options.json 不是合法 JSON: ${(error as Error).message}`)
+  }
+  return validateLaunchConfig(parsed)
+}

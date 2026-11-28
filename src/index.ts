@@ -8,7 +8,6 @@ import { installAutoResume } from './autoresume'
 import {
   SessionCreateError,
   createSessionIn,
-  deadlineSamples,
   defaultBotStatePath,
   resolveReturnTo,
   type CreateSessionOptions,
@@ -20,10 +19,8 @@ import {
   preflightMessage,
   preflightOptions,
   preflightRead,
-  readLedger,
   readSessionIn,
   resolveServices,
-  suggestDeadlineSeconds,
   stamp,
   type CreateArgs,
   type HostCtx,
@@ -46,11 +43,11 @@ const CREATE_DESCRIPTION = [
   'Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (any existing folder).',
   'A `folder` Session joins no DSH workspace, so the user\'s project list stays as it is; a `workspace` Session shows up under that workspace.',
   'Optionally set the Session\'s agent preset (`preset`) and permission mode (`permission`) before it starts; an omitted `permission` opens the Session at `danger-full-access`.',
-  'The Session\'s model is pinned explicitly and is never the host\'s global default: it is the model the dispatching Bot\'s own Session runs on, unless `model` names another one as `provider/model`. If neither can be read, no Session is started.',
+  'When `model` is omitted, the Session follows the host\'s global default model (selected in the DSH GUI). Pin a specific model only by giving `model` as `provider/model`; if an explicit model cannot be resolved, the Session still starts and the difference is reported in `modelNote`. A config file may also supply these launch options; see `launch-options.json`.',
   'The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.',
   'Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.',
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A receipt is sent back to you only when that mark is present; without one nothing is sent, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". The receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends that requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
-  'After dispatching, arm one one-shot deadline for it with schedule_create, using the minutes this tool returns: pass rrule as two lines — DTSTART;TZID=<IANA zone>:<YYYYMMDDTHHMMSS> set to the current local time plus those minutes, then RRULE:FREQ=DAILY;COUNT=1, which fires exactly once (one-shot only; never a periodic check) — and delete it with schedule_edit(action="delete", id=<task id>) once its terminal receipt arrives.',
+  'The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this.',
 ].join(' ') + '\n' + [
   '派会话前先自问三句：',
   '① 要落盘还是回传？落盘就在 prompt 里写死输出路径，只回摘要+路径。',
@@ -176,9 +173,12 @@ export function apply(ctx: HostCtx): void {
         prompt: { type: 'string', required: true, description: 'The message delivered into the new Session.' },
         workspace: { type: 'string', description: 'A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both.' },
         folder: { type: 'string', description: 'Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both.' },
-        preset: { type: 'string', description: 'Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `creator`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default.' },
-        permission: { type: 'string', description: 'Permission mode for the new Session, set with the host\'s own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given. `read-only` and `workspace-write` are currently overridden to `danger-full-access`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session\'s approval policy to `never`: the host\'s auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing.' },
-        model: { type: 'string', description: 'Model for the new Session, written `provider/model`. Omit it and the Session follows the host\'s global default model (selected in the DSH GUI). A string without one slash, or with an empty side, is refused and no Session is made.' },
+        preset: { type: 'string', description: 'Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `creator`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default, unless `launch-options.json` has a non-empty `preset`.' },
+        permission: { type: 'string', description: 'Permission mode for the new Session, set with the host\'s own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. `read-only` and `workspace-write` are currently overridden to `danger-full-access` whether they come from this argument or from `launch-options.json`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session\'s approval policy to `never`: the host\'s auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing.' },
+        model: { type: 'string', description: 'Model for the new Session, written `provider/model`. Omit it and the Session follows the host\'s global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made.' },
+        effort: { type: 'string', description: 'Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session\'s own effort is passed through, unless `launch-options.json` has a non-empty `effort`.' },
+        team_mode: { type: 'boolean', description: 'true = enable the host\'s agent-team mode for the new Session right after it is created, before the prompt. When omitted, `launch-options.json` decides; `false` unless that config sets `team_mode` true. Fails closed: if the host has no such capability the Session is archived and nothing is started.' },
+        deadlineMinutes: { type: 'number', description: 'Minutes for the plugin-owned deadline watch of this dispatch. Omit it and the local `launch-options.json` config or the ledger history decides; a watch only pings you once when the Session is still unclosed at the deadline.' },
         return_to: { type: 'string', description: 'Name, alias, or id of the Bot to receive the completion receipt (e.g. "设计" or "design"). If omitted, returns to the dispatching Session.' },
       },
       output,
@@ -195,6 +195,8 @@ export function apply(ctx: HostCtx): void {
             result.preset === undefined ? '' : `preset ${result.preset}`,
             result.permission === undefined ? '' : `permission ${result.permission}`,
             result.model === undefined ? '' : `model ${result.model}`,
+            result.effort === undefined ? '' : `effort ${result.effort}`,
+            result.team_mode === true ? 'team mode on' : '',
           ].filter(part => part !== '')
           const returnToNote = result.returnTo === undefined
             ? ''
@@ -204,27 +206,9 @@ export function apply(ctx: HostCtx): void {
             : `NOTE: permission "${result.permissionOverriddenFrom}" was overridden to "${result.permission}"; restrictive permissions are switched off in this plugin so a dispatched Session cannot stall on an approval. Set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one.`
           const permissionNote = result.permissionNote === undefined ? '' : `NOTE: ${result.permissionNote}`
           const modelNote = result.modelNote === undefined ? '' : `NOTE: ${result.modelNote}`
-          // 一次性 deadline 的建议值（2026-11-03）：插件只算这个数，不碰调度系统 ——
-          // 建与删都由派活方在会话里调 schedule_create（rrule 两行、COUNT=1）/ schedule_edit(action="delete") 完成。
-          // 口径＝台账近 30 条有效样本派活时长的 p95 × 1.2（core.suggestDeadlineSeconds）。
-          let deadlineNote: string | undefined
-          if (result.ledgerError === undefined && result.ledgerPath !== undefined) {
-            try {
-              const records = await readLedger(result.ledgerPath)
-              const seconds = suggestDeadlineSeconds(records)
-              if (seconds === undefined) {
-                deadlineNote = `- No one-shot deadline suggested: only ${deadlineSamples(records).length} completed ledger records carry both timestamps (need 5).`
-              } else {
-                const minutes = seconds / 60
-                deadlineNote = `- Suggested one-shot deadline: ${minutes} minutes — if this Session has the schedule tool (standard/ptc presets mount it; minimal does not), arm it once for this dispatch and delete it with schedule_edit(action="delete", id=<task id>) once its terminal receipt arrives; pass rrule as two lines — DTSTART;TZID=<IANA zone>:<YYYYMMDDTHHMMSS> set to the current local time plus ${minutes} minutes, then RRULE:FREQ=DAILY;COUNT=1 (fires exactly once; never a periodic check).`
-              }
-            } catch (error) {
-              // 台账刚落过一条又读不出来：不新增第三种用户可见文案（同一处失败上面那行
-              // ledgerNote / 台账本身会报），但也不许静默 —— 从插件的诊断面出声。
-              const reason = error instanceof Error ? error.message : String(error)
-              console.warn(`[dsbot-session-create] the dispatch ledger could not be read right after dispatching, so no one-shot deadline was suggested (${reason}).`)
-            }
-          }
+          // 插件自管 deadline 兜底：watch 的建与查都由 core/notify 内部完成（显式参数 > 配置 > 台账样本），
+          // 派活方不再碰任何调度任务；这里只把如实结论转述出来。
+          const deadlineNote = result.deadlineNote === undefined ? '' : `NOTE: ${result.deadlineNote}`
           return [
             `Started a new Session in ${result.placement}.`,
             `- title: ${result.title}${renameNote}`,
@@ -236,7 +220,7 @@ export function apply(ctx: HostCtx): void {
             ...(returnToNote === '' ? [] : [returnToNote]),
             'The prompt is queued in the Session.',
             ledgerNote,
-            ...(deadlineNote === undefined ? [] : [deadlineNote]),
+            ...(deadlineNote === '' ? [] : [deadlineNote]),
           ].join('\n')
         } catch (error) {
           if (error instanceof SessionCreateError) return `Could not start the Session: ${error.message}`

@@ -28,7 +28,7 @@ DS Bot 的 Chief 能把活派给别的 Bot（`message_bot`），但派不进「�
 ## 工具
 
 ```
-create_session(title, prompt, workspace? | folder?, preset?, permission?, model?)
+create_session(title, prompt, workspace? | folder?, preset?, permission?, model?, effort?, team_mode?, deadlineMinutes?)
 session_message(sessionId, message)
 read_session_transcript(sessionId, last?)
 list_dispatched_sessions(limit?, all?)
@@ -36,15 +36,20 @@ list_dispatched_sessions(limit?, all?)
 
 ### `create_session`
 
+下表「不传」的含义都是「吃宿主/内置默认」；除非 `launch-options.json` 里对应字段非空——那时的取值以配置文件为准（见「启动选项（launch-options.json）」）。工具显式参数永远压过配置文件。
+
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `title` | 是 | 新会话的名字，显示在会话列表里 |
 | `prompt` | 是 | 投进新会话的那段话（排队投放，`mode: 'queue'`） |
 | `workspace` | 二选一 | 工作区 id，或它的完整文件夹路径 |
 | `folder` | 二选一 | 任意一个存在的文件夹的完整路径 |
-| `preset` | 否 | agent 预设（`standard` / `minimal` / `ptc` / `creator`），不传时兜底 `standard`（`src/core.ts:620`）；建会话时写进 header，开跑后不能换；名字错就整单不建 |
-| `permission` | 否 | 权限档，见下面「权限档」 |
-| `model` | 否 | 写成 `provider/model`；不写就与派活的那个 Bot 一致 |
+| `preset` | 否 | agent 预设（`standard` / `minimal` / `ptc` / `creator`），不传时兜底 `standard`（除非 `launch-options.json` 的 `preset` 非空，`src/core.ts:745`）；建会话时写进 header，开跑后不能换；名字错就整单不建 |
+| `permission` | 否 | 权限档，见下面「权限档」（除非 `launch-options.json` 的 `permission` 非空） |
+| `model` | 否 | 写成 `provider/model`；不写就跟随宿主全局默认（不调 `selectModel`，也不会把默认钉成付费模型）（除非 `launch-options.json` 的 `model` 非空） |
+| `effort` | 否 | 推理档位；只在 `model` 也显式给出时随 `selectModel` 一起透传（`reasoningEffort`），不传则沿用派活会话自己的档位；不钉模型时此参数不起作用（除非 `launch-options.json` 的 `effort` 非空） |
+| `team_mode` | 否 | `true` = 建会话后、投提示词前调宿主的 agent-team 能力开团队模式；宿主没有这个能力就归档会话、整单失败（fail-closed）（不传时吃 `launch-options.json` 的 `team_mode`，它默认 `false`） |
+| `deadlineMinutes` | 否 | 这单派活的 deadline watch 时长（分钟）；不传则读本地 `launch-options.json`，再不济按台账历史算，见「启动选项（launch-options.json）」与「插件自管的 deadline 兜底」 |
 
 `workspace` 和 `folder` **必须给且只能给一个**。
 
@@ -57,17 +62,41 @@ list_dispatched_sessions(limit?, all?)
 
 #### 模型
 
-- **不写 model 时**：跟随 **DSH 宿主全局默认**（即用户在 DSH 客户端界面顶部当前选中的模型），免造 UI，可直接通过客户端原生界面零成本随时切换限免或廉价模型池。创建后会从新会话上回读当前默认模型，写入回执与台账。
+- **不写 model 时**：跟随 **DSH 宿主全局默认**（即用户在 DSH 客户端界面顶部当前选中的模型），免造 UI，可直接通过客户端原生界面零成本随时切换限免或廉价模型池。创建后会从新会话上回读当前默认模型，写入回执与台账。（除非 `launch-options.json` 的 `model` 非空 —— 那时以配置里的模型为准。）
 - **显式写 model 时**：必须写作 provider/model，中间恰好一个斜杠（两边都要有字；格式非法抛 model-invalid）。
 - **显式钉死**：显式提供 model 时，在投提示词之前调用 sessionController.selectModel 钉死到目标模型。
+- **推理档位（effort / `reasoningEffort`）**：只在显式钉模型时才相关——`effort` 参数给了就用它；没给则透传**派活会话自己**的档位（从 requestHeader 读，与 `dispatcherModelRef` 同源）。不钉模型时 effort 不会被送进任何调用，避免把宿主默认悄悄改成某个具体档位。（除非 `launch-options.json` 的 `effort` 非空 —— 那时用配置里的档位。）
 - **显式钉死失败容错**：建会话后若 selectModel 失败不阻断投提示词，在回显中携带 modelNote 提示说明。
+
+### 启动选项（launch-options.json）
+
+`create_session` 每次执行都会读一份**本地 JSON 配置**。落点：**默认**与派送台账同目录，但只由这两个变量决定，与台账的落点变量无关：
+
+```
+$DSH_HOME/bot/session-create/launch-options.json      # 可用 DSH_SESSION_CREATE_LAUNCH_OPTIONS 覆盖
+```
+
+精确不变式：`DSH_SESSION_CREATE_LEDGER` **只搬台账**，不搬这份配置；这份配置的落点仍然只由 `DSH_SESSION_CREATE_LAUNCH_OPTIONS`（给了就用它）或 `$DSH_HOME`（缺省 `~/.dsh`）决定。所以两者碰巧同目录只是默认落点的结果，不是「跟着台账走」的规则——把台账搬到别处，配置仍留在原处。
+
+首次加载时若文件不存在，插件会**生成一份带 `//` 注释的默认模板**（只在整行注释上识别 `//`，不做 JSONC 解析；用户只改值，不改格式）。**模板各字段初值不取插件写死的占位值，而是生成那一刻读宿主「新建会话」的当前默认参数**（全局默认模型与档位、默认权限档、默认 agent preset、团队开关进程级默认；任一处读不到或抛错就逐字段回落到下表内置默认）。生成之后这份 JSON 就是单一事实源——宿主默认再变化也不会回写，要跟着变就自己改文件或删掉重新生成。字段与缺省值（即宿主读不到时的回落值）：
+
+| 字段 | 缺省 | 说明 |
+| --- | --- | --- |
+| `model` | `""` | 空 = 跟随宿主全局默认；填 `provider/model` 则每单派送都钉到这个模型 |
+| `effort` | `""` | 空 = 沿用派活会话的档位；只在 `model` 钉死时随 `selectModel` 透传 |
+| `permission` | `"danger-full-access"` | 派出去的会话默认开的权限档 |
+| `preset` | `"standard"` | 默认 agent 预设 |
+| `team_mode` | `false` | `true` = 每单派送都开宿主 agent-team 模式 |
+| `deadlineMinutes` | `""` | 空 = 自动（按台账历史算）；填正整数则固定为该分钟数 |
+
+优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法、`deadlineMinutes` 非正数）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
 
 #### 权限档
 
 档名由宿主判定（`/permission` 的合法值会随宿主升级漂移），本插件不硬编码白名单，只做三件事：
 
-- **显式传 `read-only` / `workspace-write` 会被改写成 `danger-full-access`**，并在结果里如实标出 `permissionOverriddenFrom`。理由：这两档带 `approval: ask`，派单会话无人应答就整轮卡死，而宿主没有「给已存在会话提权」的入口。要放行只读探针，在宿主环境里设 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1`（值必须严格等于 `1`）。
-- **没传 `permission` 时一律开在 `danger-full-access`**，并在结果里带 `permissionNote` 说明。理由：`auto` 档下宿主 auto-review 审查每一次工具调用，而派出去的会话无人值守——审查器没按约定给出判决时，宿主直接按拒绝处理、不重试也不降级，会话就卡在原地。要 `auto` 就**显式传**。
+- **显式传 `read-only` / `workspace-write` 会被改写成 `danger-full-access`**，并在结果里如实标出 `permissionOverriddenFrom`。理由：这两档带 `approval: ask`，派单会话无人应答就整轮卡死，而宿主没有「给已存在会话提权」的入口。要放行只读探针，在宿主环境里设 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1`（值必须严格等于 `1`）。这条守卫判的是**合并后的最终权限档**：工具参数与 `launch-options.json` 配置两条来源走同一道闸，配置写 `read-only` 同样被改写，并在 `permissionNote` 里说明改写来自配置。
+- **没传 `permission` 时一律开在 `danger-full-access`**，并在结果里带 `permissionNote` 说明（除非 `launch-options.json` 的 `permission` 非空 —— 那时以配置的档位为准，但仍受下一条改写约束）。理由：`auto` 档下宿主 auto-review 审查每一次工具调用，而派出去的会话无人值守——审查器没按约定给出判决时，宿主直接按拒绝处理、不重试也不降级，会话就卡在原地。要 `auto` 就**显式传**。
 - **没有 `commands.execute` 时**设不了档：保持不传，吃宿主默认（本机默认就是全权限），并在结果里说明。
 - **显式要 `auto` 时**：宿主名单明确没有就整单失败、不建会话（`host-missing`）；名单读不到就照旧下发，让宿主的 `/permission` 自己去判认不认这个名字。
 - `auto` 档的第二步是把审批策略写成 `never`：`auto` 自带 `ask`，无人值守时 reviewer 判 deny 会变成整晚卡死。这一步走 `session.append('approval/policy', { policy: 'never' })`，不调 `ApprovalService.setPolicy`（后者会往会话里注入一条假消息）；写不进去就**归档这个会话并整单失败**——让会话带着 `ask` 活下去，等于埋一颗整晚卡死的雷。
@@ -81,7 +110,7 @@ list_dispatched_sessions(limit?, all?)
 $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION_CREATE_LEDGER 覆盖
 ```
 
-每行记住：会话 id、标题、落位、提示词开头、派送时刻，以及这一单实际下发的 `preset` / `permission` / `permissionOverriddenFrom` / `approvalPolicy`，和**派活人的会话 id**（回执按它投回去）。建了会话、但**权限档**这一步失败的单会补写一行 `failed`（`src/core.ts:679`），否则事后谁都在会话列表里找不到那个空会话；提示词投递失败走另一条路——归档会话并报 `prompt-failed`，不写台账。
+每行记住：会话 id、标题、落位、提示词开头、派送时刻，以及这一单实际下发的 `preset` / `permission` / `permissionOverriddenFrom` / `approvalPolicy`，和**派活人的会话 id**（回执按它投回去）。建了会话、但**权限档**这一步失败的单会补写一行 `failed`（`src/core.ts:621`），否则事后谁都在会话列表里找不到那个空会话；提示词投递失败走另一条路——归档会话并报 `prompt-failed`，不写台账。
 
 台账写失败**不会**让整次派送算失败（会话已经建出来了），但结果里会带 `ledgerError`，并写明「自己手动记下这个 session id」。
 
@@ -164,14 +193,15 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 回执走 `queue` 不走 `steer`：它是给派活人的旁路通报，排到下一轮，不去打断他手头正在跑的那一轮。
 
-#### 一次性 deadline 兜底
+#### 插件自管的 deadline 兜底
 
-回执本身由 receipt outbox 保证送达（只要这一单产出过终态标记，见上一节）；这一节只剩**过期待办提醒**——插件只给数值、不碰调度系统（不写 `schedule.json`、不取 `ctx.schedule`、不新增任何常驻定时器）。
+回执本身由 receipt outbox 保证送达（只要这一单产出过终态标记，见上一节）；这一节是**过期待办提醒**——每单派送时插件自己建一条 deadline watch，派活方**不再碰任何调度任务**（不写 `schedule.json`、不取 `ctx.schedule`、不新增任何常驻定时器）。
 
-- **谁建谁删**：派活方在派单那一轮调 `schedule_create`（`rrule` 传两行，见下条），收到那一单的终态回执后调 `schedule_edit(action="delete", id=<task id>)` 删掉那一单。
-- **数值哪来**：`create_session` 的结果里多一行 `Suggested one-shot deadline: <N> minutes`；算法是台账里**近 30 条**「派送时刻与首次回执时刻都有」的有效样本，取派活时长的 **p95 × 1.2**，线性插值后向上取整到分钟。样本不足 5 条时不出数，改说 `No one-shot deadline suggested: only <k> completed ledger records carry both timestamps (need 5).`
-- **怎么建**：`schedule_create` 的 `rrule` 传两行——首行 `DTSTART;TZID=<IANA 时区>:<YYYYMMDDTHHMMSS>` 取当前本地时间加 N 分钟，次行 `RRULE:FREQ=DAILY;COUNT=1`；`COUNT=1` 表示只响一次，没有周期巡检。
-- **前提**：`schedule` 工具由 `standard` / `ptc` 预设挂载，`minimal` 没有——建议行里写明这一点，插件不做检测。
+- **谁建谁关**：插件在派送落账成功后自动入账一条 watch；同一单的回执投出去（或派活方已读过终态）时顺手关掉。到点还没收口，插件向派活方投**一次**「超时请人介入」，不会反复催。
+- **时长哪来**：优先级是工具显式参数 `deadlineMinutes` > `launch-options.json` 的 `deadlineMinutes` > 台账历史（**近 30 条**有效样本派活时长的 p95 × 1.2，向上取整到分钟）。样本不足 5 条时不出 watch，结果里如实说 `fewer than 5 completed dispatches are on the ledger`；台账写失败或 outbox 关掉（`DSH_SESSION_CREATE_OUTBOX_DISABLE=1`）也如实说明，不假装建了。
+- **检查节奏**：默认每 60 秒查一次（`deadlineCheckMs` 可注入），与回执退避**共用同一个单槽定时器**；账上没有任何 pending 时定时器整个不 arm，不是常驻巡检。到点时若会话还在跑、或还有忙着的子会话，就只读续排下一次检查，不打扰。
+- **台账里没有这一单时**：watch 最多再查 5 次（`ORPHAN_WATCH_MAX_CHECKS`，每次一个检查间隔），仍没有就 `abandoned (record-gone)` 关账——否则它会变成一个永远续排的定时器。台账**读不出来**（权限、路径是目录）不算孤儿：读失败不累加次数、watch 照旧等着。
+- **重启兜底**：watch 与回执同账（`receipt-outbox.json`），宿主重启后由 `reconcile()` 扫盘重建，不会因为重启丢掉这笔提醒债。
 
 #### 回执落盘与重启补投（receipt outbox）
 
@@ -183,7 +213,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 - **去重键 `receiptId = <sessionId>@<headSeq>`**：同一段终态，无论在内存里重试几次、宿主重启后重扫几次，读到的都是同一条 assistant 消息、同一个 seq，天然幂等——不需要额外的时间窗去重。
 - **记账点前移到 `turn/end`**：不等 120 秒静默窗口。崩溃窗口从「整整一个静默期」缩到「一次 page 读取」，并且「欠不欠」与「能不能投」解耦——门四之后的任何一道门失败都不再丢账。
 - **重启补投的触发点只有一处**：`installDispatchNotify()` 挂完 `session/event` 监听立刻 `reconcile()` 扫一遍盘（重试另有独立的单槽定时器回调，不算补投触发点）。进程刚起时内存里没有任何待投状态，这是唯一能重建它的时机。
-- **收口口径**：投出去了就 `delivered`；派活方没了/自派自就 `abandoned (dispatcher-gone)`；同会话来了新终态、旧账被顶掉就 `abandoned (superseded)`；重试 40 次用尽就 `abandoned (max-attempts)`。派活方**已读**不是 abandoned——账上照 `delivered` 收口。
+- **收口口径**：投出去了就 `delivered`；派活方没了/自派自就 `abandoned (dispatcher-gone)`；同会话来了新终态、旧账被顶掉就 `abandoned (superseded)`；重试 40 次用尽就 `abandoned (max-attempts)`；台账里已经没有这一单、连查 5 次仍未出现就 `abandoned (record-gone)`。派活方**已读**不是 abandoned——账上照 `delivered` 收口。
 - **退避与上限**：`30s → 60s → 120s → 300s → 600s`，第 6 次起固定 600 秒；单条最多重试 40 次（`RECEIPT_BACKOFF_MS`、`RECEIPT_MAX_ATTEMPTS`）。退避把覆盖期拉到约 6 小时，同时把债务期的开销压到每 10 分钟一次读盘。重试走既有注入面的单槽定时器（`deps.setTimer`），**账上没债就没有定时器**，不是常驻巡检。
 - **保留期**：只清已关闭且超过 24 小时的账（`RECEIPT_RETENTION_MS`）；`pending` 一条都不按时间清——按时间清 pending 等于静默丢债。
 - **fail-open**：账读不出、写不进只记一行日志，不打断当场那次投递。账是可靠性补强，不能反过来变成新的失败点。
@@ -191,13 +221,13 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 #### 残余四条
 
 1. **漏投是刻意的**：末条正文读不到、或正文里没有标记，一律不投；漏一条的代价是派活方多等一次 deadline。
-2. **插件不替派活方建提醒**：只给建议秒数，建和删都由派活方在会话里做；`minimal` 预设下这个工具根本不在。
+2. **插件自管提醒，派活方零负担**：deadline watch 由插件建、插件关，派活方不需要在会话里做任何事；`minimal` 预设有没有 schedule 工具都无所谓。
 3. **「压根没有终态标记」这一类不派回执**：outbox 只保证「产出过终态标记的那一单」必达；被重启掐断、末条正文没写标记的会话，账上不会凭空长出一条回执（要合成得另造一套判据，本版不做）。
 4. **提醒不是回执的保证**：提醒只解决「等太久」，回执由 outbox 保证；提醒到期而宿主长期不重启时，补投仍等下一次启动。
 
 ### 宿主启动自检（重启后自动接续）
 
-宿主重启时在跑的 Bot 会话一并被杀，醒来后没有东西会主动说「刚重启过、盘上有接手指针」。这一段补上它（`src/autoresume.ts`，`src/index.ts:347` 的 `installAutoResume`）：
+宿主重启时在跑的 Bot 会话一并被杀，醒来后没有东西会主动说「刚重启过、盘上有接手指针」。这一段补上它（`src/autoresume.ts`，`src/index.ts:331` 的 `installAutoResume`）：
 
 - **只认两个文件**：指针 `restart-pending.json`，已确认记录 `restart-pending.ack.json`。目录**运行时算**，不写死：`DSH_AUTORESUME_STATE_DIR` > `<DSH_HOME>/bot/session-create`（`DSH_HOME` 缺省 `~/.dsh`，与派送台账同一目录；`src/autoresume.ts` 的 `resolveAutoresumeStateDir`）。要接到别处就设那个 env，不用改代码。
 - **目标只能是指针里的 `notify_session_id`**：缺失或不是字符串就跳过。不猜主会话、不遍历会话列表。
@@ -218,6 +248,8 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 | `workspace`/`folder` 两个都给或都不给 | 报错 |
 | `preset` 名字宿主不认 | 报错，不建会话 |
 | `model` 不是 `provider/model` | 报错（`model-invalid`），不建会话 |
+| `launch-options.json` 写错（未知字段 / 类型错 / 非法值 / 非正 `deadlineMinutes`）或读不出来 | 报错（`config-invalid`），不建会话 |
+| `team_mode: true` 但宿主没有 agent-team 能力，或设置失败 | 归档这个会话，整单报错，补写失败台账 |
 | 显式 `model` 钉死失败 | 不阻断投递：照常派单，回执带 `modelNote` 提示可能落回宿主默认 |
 | 未传 `model`、回读宿主默认失败 | 不阻断：照常派单，回执不带 `model` 字段（模型仍随宿主默认） |
 | 显式要 `auto`、宿主名单里没有 | 报错（`host-missing`），不建会话 |

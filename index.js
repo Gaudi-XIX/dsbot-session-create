@@ -4,14 +4,14 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 // src/autoresume.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdir as mkdir3, readFile as readFile3, rename as rename2, writeFile as writeFile2 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { dirname as dirname3, join as join3 } from "node:path";
+import { homedir as homedir3 } from "node:os";
+import { dirname as dirname4, join as join4 } from "node:path";
 
 // src/core.ts
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir as mkdir2, readFile as readFile2, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname as dirname2, join as join2 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname3, join as join3 } from "node:path";
 
 // src/outbox.ts
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -22,6 +22,12 @@ var RECEIPT_OUTBOX_DISABLE_ENV = "DSH_SESSION_CREATE_OUTBOX_DISABLE";
 var RECEIPT_BACKOFF_MS = [30000, 60000, 120000, 300000, 600000];
 var RECEIPT_MAX_ATTEMPTS = 40;
 var RECEIPT_RETENTION_MS = 86400000;
+function kindOf(entry) {
+  return entry.kind ?? "receipt";
+}
+function deadlineIdOf(sessionId) {
+  return `${sessionId}@deadline`;
+}
 function receiptIdOf(sessionId, headSeq) {
   return `${sessionId}@${headSeq}`;
 }
@@ -87,6 +93,31 @@ function enqueueEntry(entries, entry) {
     return [...entries, entry];
   return entries.map((item) => item.receiptId === entry.receiptId ? { ...item, attempts: item.attempts + 1, lastAttemptAt: item.lastAttemptAt ?? entry.createdAt } : item);
 }
+function enqueueDeadline(entries, entry) {
+  const receiptId = deadlineIdOf(entry.sessionId);
+  if (entries.some((item) => item.receiptId === receiptId))
+    return entries;
+  return [
+    ...entries,
+    {
+      ...entry,
+      headSeq: entry.headSeq ?? 0,
+      receiptId,
+      kind: "deadline"
+    }
+  ];
+}
+function closeDeadline(entries, sessionId, patch) {
+  const receiptId = deadlineIdOf(sessionId);
+  return entries.map((entry) => {
+    if (entry.receiptId !== receiptId || entry.kind !== "deadline" || entry.status !== "pending")
+      return entry;
+    return { ...entry, ...patch };
+  });
+}
+function pendingDeadlines(entries, sessionId) {
+  return pendingOf(entries, sessionId).filter((entry) => kindOf(entry) === "deadline" && entry.deadline !== undefined);
+}
 function closeEntry(entries, sessionId, patch, options = {}) {
   return entries.map((entry) => {
     if (entry.sessionId !== sessionId || entry.status !== "pending")
@@ -114,6 +145,170 @@ function retryDelayOf(attempts, backoff = RECEIPT_BACKOFF_MS) {
 }
 function pendingOf(entries, sessionId) {
   return entries.filter((entry) => entry.status === "pending" && (sessionId === undefined || entry.sessionId === sessionId));
+}
+
+// src/config.ts
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname as dirname2, join as join2 } from "node:path";
+var LAUNCH_OPTIONS_ENV = "DSH_SESSION_CREATE_LAUNCH_OPTIONS";
+var LAUNCH_OPTIONS_FILE = "launch-options.json";
+var DEFAULT_LAUNCH_CONFIG = {
+  model: "",
+  effort: "",
+  permission: "danger-full-access",
+  preset: "standard",
+  team_mode: false,
+  deadlineMinutes: ""
+};
+var CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG));
+function hostInitialConfig(host) {
+  const initial = { ...DEFAULT_LAUNCH_CONFIG };
+  if (!host)
+    return initial;
+  try {
+    const selection = host.agentDefaultModel?.currentSelection?.();
+    if (selection && typeof selection.provider === "string" && typeof selection.model === "string" && selection.provider.trim() && selection.model.trim()) {
+      initial.model = `${selection.provider.trim()}/${selection.model.trim()}`;
+    }
+    if (selection && typeof selection.reasoningEffort === "string" && selection.reasoningEffort.trim()) {
+      initial.effort = selection.reasoningEffort.trim();
+    }
+  } catch {}
+  try {
+    const direct = host.permissionPresets?.defaultPreset;
+    const fromGetter = typeof direct === "string" && direct.trim() ? direct.trim() : undefined;
+    const fromCatalog = fromGetter ?? host.permissionPresets?.catalog?.()?.defaultPreset;
+    if (typeof fromCatalog === "string" && fromCatalog.trim())
+      initial.permission = fromCatalog.trim();
+  } catch {}
+  try {
+    const defaultId = host.agentPresets?.defaultId;
+    if (typeof defaultId === "string" && defaultId.trim())
+      initial.preset = defaultId.trim();
+  } catch {}
+  try {
+    const team = host.agentTeams?.defaultEnabled;
+    if (typeof team === "boolean")
+      initial.team_mode = team;
+  } catch {}
+  return initial;
+}
+function renderTemplate(config) {
+  const body = JSON.stringify({
+    model: config.model,
+    effort: config.effort,
+    permission: config.permission,
+    preset: config.preset,
+    team_mode: config.team_mode,
+    deadlineMinutes: config.deadlineMinutes
+  }, null, 2);
+  return `// launch-options.json — session.create 的本地启动选项
+// 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
+// 本文件首次生成时各字段初值取自宿主「新建会话」的当前默认参数；生成后以本文件为准，宿主默认变化不回写。
+//
+// model: 空串＝不钉模型，跟随宿主全局默认；要钉就写 "provider/model"。
+// effort: 空串＝跟随派活 Bot；模型未钉时该值不生效。
+// permission: 权限档，默认 danger-full-access。
+// preset: agent preset，默认 standard。
+// team_mode: true＝建会话后启用 agent teams。
+// deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+${body}
+`;
+}
+function invalid(message) {
+  return new SessionCreateError("config-invalid", message);
+}
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function validateString(value, field, fallback) {
+  if (typeof value !== "string")
+    throw invalid(`launch-options.json: ${field} 必须是字符串`);
+  const trimmed = value.trim();
+  return trimmed || fallback;
+}
+function validateLaunchConfig(value) {
+  if (!isPlainObject(value))
+    throw invalid("launch-options.json: 顶层必须是对象");
+  for (const key of Object.keys(value)) {
+    if (!CONFIG_KEYS.has(key))
+      throw invalid(`launch-options.json: 未知字段 ${key}`);
+  }
+  const model = validateString(value.model, "model", "");
+  if (model) {
+    const slash = model.indexOf("/");
+    if (slash <= 0 || slash === model.length - 1) {
+      throw invalid("launch-options.json: model 必须是 provider/model");
+    }
+    if (model.slice(0, slash).trim() !== model.slice(0, slash) || model.slice(slash + 1).trim() !== model.slice(slash + 1)) {
+      throw invalid("launch-options.json: model 必须是 provider/model");
+    }
+  }
+  const permission = validateString(value.permission, "permission", DEFAULT_LAUNCH_CONFIG.permission);
+  const preset = validateString(value.preset, "preset", DEFAULT_LAUNCH_CONFIG.preset);
+  const effort = validateString(value.effort, "effort", "");
+  let teamMode = DEFAULT_LAUNCH_CONFIG.team_mode;
+  if (value.team_mode !== undefined) {
+    if (typeof value.team_mode !== "boolean")
+      throw invalid("launch-options.json: team_mode 必须是布尔值");
+    teamMode = value.team_mode;
+  }
+  let deadlineMinutes = DEFAULT_LAUNCH_CONFIG.deadlineMinutes;
+  if (value.deadlineMinutes !== undefined && value.deadlineMinutes !== "") {
+    if (typeof value.deadlineMinutes !== "number" || !Number.isFinite(value.deadlineMinutes) || value.deadlineMinutes <= 0) {
+      throw invalid("launch-options.json: deadlineMinutes 必须是空串或正有限数");
+    }
+    deadlineMinutes = value.deadlineMinutes;
+  }
+  return { model, effort, permission, preset, team_mode: teamMode, deadlineMinutes };
+}
+function configPath(options) {
+  const env = options.env ?? process.env;
+  const override = env[LAUNCH_OPTIONS_ENV]?.trim();
+  if (override)
+    return override;
+  const home = options.home ?? homedir();
+  return join2(sessionCreateDir(env, home), LAUNCH_OPTIONS_FILE);
+}
+function loadLaunchConfig(options = {}) {
+  const path = configPath(options);
+  const log = options.log ?? ((message) => console.warn(message));
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    const code = error.code;
+    if (code !== "ENOENT")
+      throw invalid(`读取 launch-options.json 失败: ${error.message}`);
+    const initial = hostInitialConfig(options.host);
+    try {
+      mkdirSync(dirname2(path), { recursive: true });
+      writeFileSync(path, renderTemplate(initial), { encoding: "utf8", flag: "wx" });
+      return initial;
+    } catch (writeError) {
+      const writeCode = writeError.code;
+      if (writeCode === "EEXIST") {
+        try {
+          text = readFileSync(path, "utf8");
+        } catch (readError) {
+          throw invalid(`读取 launch-options.json 失败: ${readError.message}`);
+        }
+      } else {
+        log(`launch-options.json 模板写入失败，本次用默认值: ${writeError.message}`);
+        return { ...DEFAULT_LAUNCH_CONFIG };
+      }
+    }
+  }
+  const stripped = text.split(/\r?\n/).filter((line) => !line.trimStart().startsWith("//")).join(`
+`);
+  let parsed;
+  try {
+    parsed = JSON.parse(stripped);
+  } catch (error) {
+    throw invalid(`launch-options.json 不是合法 JSON: ${error.message}`);
+  }
+  return validateLaunchConfig(parsed);
 }
 
 // src/core.ts
@@ -153,7 +348,9 @@ function resolveServices(ctx) {
     agentPresets: pickService(ctx, "agentPresets"),
     commands: pickService(ctx, "commands"),
     approval: pickService(ctx, "approval"),
-    permissionPresets: pickService(ctx, "permissionPresets")
+    permissionPresets: pickService(ctx, "permissionPresets"),
+    agentTeams: pickService(ctx, "agentTeams"),
+    agentDefaultModel: pickService(ctx, "agentDefaultModel")
   };
 }
 function safeGet(ctx, name) {
@@ -249,18 +446,75 @@ function resolveDefaultPermission(ctx, options) {
   options.permission = FULL_PERMISSION;
   return 'the `permission` option was omitted, so the Session was opened at "' + FULL_PERMISSION + '" (a permission preset is chosen only when `permission` is given).';
 }
+function normalizeDeadlineMinutes(value) {
+  if (value === undefined || value === "")
+    return;
+  const minutes = typeof value === "number" ? value : Number(value.trim());
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    throw new SessionCreateError("config-invalid", `deadlineMinutes must be a positive finite number; got ${String(value)}`);
+  }
+  return minutes;
+}
+function normalizeTeamMode(value) {
+  if (value === undefined || value === "")
+    return;
+  if (typeof value === "boolean")
+    return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === "true")
+      return true;
+    if (trimmed === "false")
+      return false;
+  }
+  throw new SessionCreateError("config-invalid", `team_mode must be true or false; got ${String(value)}`);
+}
 function readOptions(args) {
   const preset = args?.preset?.trim() || undefined;
   const model = args?.model?.trim() || undefined;
-  const requested = args?.permission?.trim() || undefined;
-  const overridden = requested !== undefined && RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase()) && process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION !== "1" ? requested : undefined;
-  const permission = overridden === undefined ? requested : FULL_PERMISSION;
+  const effort = args?.effort?.trim() || undefined;
+  const teamMode = normalizeTeamMode(args?.team_mode);
+  const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes);
+  const permission = args?.permission?.trim() || undefined;
   return {
     ...preset === undefined ? {} : { preset },
     ...model === undefined ? {} : { model },
     ...permission === undefined ? {} : { permission },
-    ...overridden === undefined ? {} : { permissionOverriddenFrom: overridden }
+    ...effort === undefined ? {} : { effort },
+    ...teamMode === undefined ? {} : { team_mode: teamMode },
+    ...deadlineMinutes === undefined ? {} : { deadlineMinutes }
   };
+}
+function mergeLaunchConfig(options, config) {
+  if (options.model === undefined && config.model !== "")
+    options.model = config.model;
+  if (options.effort === undefined && config.effort !== "")
+    options.effort = config.effort;
+  let permissionFromConfig = false;
+  if (options.permission === undefined && config.permission !== FULL_PERMISSION) {
+    options.permission = config.permission;
+    permissionFromConfig = true;
+  }
+  if (options.preset === undefined && config.preset !== "standard")
+    options.preset = config.preset;
+  if (options.team_mode === undefined && config.team_mode)
+    options.team_mode = true;
+  if (options.deadlineMinutes === undefined && config.deadlineMinutes !== "") {
+    options.deadlineMinutes = config.deadlineMinutes;
+  }
+  return permissionFromConfig;
+}
+function guardRestrictivePermission(options, fromConfig) {
+  const requested = options.permission;
+  if (requested === undefined)
+    return;
+  if (!RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase()))
+    return;
+  if (process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION === "1")
+    return;
+  options.permissionOverriddenFrom = requested;
+  options.permission = FULL_PERMISSION;
+  return fromConfig ? 'the local launch-options.json config requested the restrictive permission "' + requested + '", so it was overridden to "' + FULL_PERMISSION + '" just like an explicit tool argument would be.' : undefined;
 }
 async function isFolder(path) {
   try {
@@ -367,6 +621,21 @@ async function applyDenyOnly(agent) {
   }
   return AUTO_APPROVAL_POLICY;
 }
+async function applyTeamMode(ctx, controller, sessionId) {
+  const setEnabled = ctx.agentTeams?.setEnabled;
+  if (typeof setEnabled !== "function") {
+    throw new SessionCreateError("host-missing", "this harness has no agentTeams.setEnabled, so team_mode could not be applied.");
+  }
+  const agent = (await controller.resolveAgent?.(sessionId))?.agent;
+  if (agent === undefined) {
+    throw new SessionCreateError("options-failed", "the Session was made but it could not be reached to enable agent teams (session unavailable).");
+  }
+  try {
+    await setEnabled(agent, true);
+  } catch (error) {
+    throw new SessionCreateError("options-failed", `the Session was made but agent teams could not be enabled (${reasonOf(error)}).`);
+  }
+}
 async function recordFailedDispatch(ledgerPath, record) {
   try {
     await appendDispatch(ledgerPath, {
@@ -378,7 +647,9 @@ async function recordFailedDispatch(ledgerPath, record) {
       ...record.preset === undefined ? {} : { preset: record.preset },
       ...record.permission === undefined ? {} : { permission: record.permission },
       ...record.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: record.permissionOverriddenFrom },
+      ...record.team_mode === undefined ? {} : { team_mode: record.team_mode },
       ...record.dispatcherSessionId === undefined ? {} : { dispatcherSessionId: record.dispatcherSessionId },
+      ...record.returnTo === undefined ? {} : { returnTo: record.returnTo },
       failed: record.failure
     });
     return;
@@ -436,7 +707,19 @@ async function createSessionIn(ctx, args, opts = {}) {
   }
   const { title, prompt, folder, workspace } = validate(args);
   const options = readOptions(args);
-  const permissionNote = resolveDefaultPermission(ctx, options);
+  const launchConfig = loadLaunchConfig({
+    env: opts.env ?? process.env,
+    home: opts.home ?? homedir2(),
+    host: {
+      agentDefaultModel: ctx.agentDefaultModel,
+      permissionPresets: ctx.permissionPresets,
+      agentPresets: ctx.agentPresets,
+      agentTeams: ctx.agentTeams
+    }
+  });
+  const permissionFromConfig = mergeLaunchConfig(options, launchConfig);
+  const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig);
+  const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote;
   const preset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset);
   const effectivePreset = preset ?? "standard";
   if (options.permission !== undefined && typeof ctx.commands?.execute !== "function") {
@@ -464,6 +747,8 @@ async function createSessionIn(ctx, args, opts = {}) {
   } catch {
     renamed = false;
   }
+  const dispatcherRef = explicit !== undefined && options.effort === undefined ? await dispatcherModelRef(controller, targetDispatcherSessionId) : undefined;
+  const resolvedEffort = options.effort ?? dispatcherRef?.reasoningEffort;
   let model;
   let modelNote;
   if (explicit !== undefined) {
@@ -474,7 +759,8 @@ async function createSessionIn(ctx, args, opts = {}) {
       await controller.selectModel({
         sessionId,
         provider: explicit.provider,
-        model: explicit.model
+        model: explicit.model,
+        ...resolvedEffort === undefined ? {} : { reasoningEffort: resolvedEffort }
       });
     } catch (error) {
       modelNote = `the Session model was NOT pinned to ${model} (${reasonOf(error)}); it may fall back to the host default model — check its model before it spends anything.`;
@@ -512,12 +798,40 @@ async function createSessionIn(ctx, args, opts = {}) {
       throw new SessionCreateError(code, `the Session was made but its permission was not applied (${reasonOf(error)}); ${tail}${note}`);
     }
   }
+  if (options.team_mode === true) {
+    try {
+      await applyTeamMode(ctx, controller, sessionId);
+    } catch (error) {
+      const archived = await archiveQuietly(ctx, sessionId);
+      const tail = archived.ok ? `the Session ${sessionId} was archived.` : `the Session ${sessionId} may still be in the session list (archiving it failed: ${archived.reason}).`;
+      const failure = error instanceof Error ? error.message : String(error);
+      const ledgerNote = await recordFailedDispatch(ledgerPath, {
+        sessionId,
+        title,
+        placement: text,
+        promptHead: headOf(prompt, 200),
+        failure,
+        ...effectivePreset === "standard" && options.preset === undefined ? {} : { preset: effectivePreset },
+        ...options.permission === undefined ? {} : { permission: options.permission },
+        ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
+        team_mode: true,
+        ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
+        ...returnToBot === undefined ? {} : { returnTo: returnToBot }
+      });
+      const note = ledgerNote === undefined ? ` It was recorded in the dispatch ledger (${ledgerPath}) so it can be found later.` : ` The dispatch ledger could not record it either (${ledgerNote}); keep this id by hand.`;
+      const code = error instanceof SessionCreateError ? error.code : "options-failed";
+      throw new SessionCreateError(code, `the Session was made but team_mode could not be applied (${reasonOf(error)}); ${tail}${note}`);
+    }
+  }
   const applied = {
     ...preset === undefined ? {} : { preset },
     ...options.permission === undefined ? {} : { permission: options.permission },
     ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
     ...approvalPolicy === undefined ? {} : { approvalPolicy },
-    ...model === undefined ? {} : { model }
+    ...model === undefined ? {} : { model },
+    ...options.effort === undefined ? {} : { effort: options.effort },
+    ...options.team_mode === undefined ? {} : { team_mode: options.team_mode },
+    ...options.deadlineMinutes === undefined ? {} : { deadlineMinutes: options.deadlineMinutes }
   };
   try {
     await controller.prompt?.({
@@ -545,11 +859,52 @@ async function createSessionIn(ctx, args, opts = {}) {
       ...applied.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: applied.permissionOverriddenFrom },
       ...applied.approvalPolicy === undefined ? {} : { approvalPolicy: applied.approvalPolicy },
       ...applied.model === undefined ? {} : { model: applied.model },
+      ...applied.effort === undefined ? {} : { effort: applied.effort },
+      ...applied.team_mode === undefined ? {} : { team_mode: applied.team_mode },
+      ...applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes },
       ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
       ...returnToBot === undefined ? {} : { returnTo: returnToBot }
     });
   } catch (error) {
     ledgerError = error instanceof Error ? error.message : String(error);
+  }
+  let deadlineNote;
+  const outboxDisabled = ((opts.env ?? process.env).DSH_SESSION_CREATE_OUTBOX_DISABLE ?? "").trim() === "1";
+  if (ledgerError === undefined && !outboxDisabled) {
+    let minutes = options.deadlineMinutes;
+    if (minutes === undefined) {
+      try {
+        const seconds = suggestDeadlineSeconds(await readLedger(ledgerPath));
+        if (seconds !== undefined)
+          minutes = seconds / 60;
+      } catch {}
+    }
+    if (minutes === undefined) {
+      deadlineNote = "no deadline watch was armed: fewer than 5 completed dispatches are on the ledger, so no duration can be suggested yet.";
+    } else {
+      const dispatchedAt = Date.now();
+      const dueAt = dispatchedAt + minutes * 60000;
+      try {
+        await mutateOutbox(defaultOutboxPath(opts.env ?? process.env, opts.home ?? homedir2(), ledgerPath), (entries) => enqueueDeadline(entries, {
+          sessionId,
+          dispatcherSessionId: targetDispatcherSessionId,
+          ...returnToBot === undefined ? {} : { returnTo: returnToBot },
+          mark: "",
+          endTime: dueAt,
+          status: "pending",
+          attempts: 0,
+          createdAt: dispatchedAt,
+          deadline: { dueAt, intervalMs: 60000 }
+        }), dispatchedAt);
+        deadlineNote = `an internal deadline watch was armed for this dispatch (${Math.round(minutes)} minutes): the plugin checks quietly, and if the Session is still unclosed at the deadline it asks you once to step in.`;
+      } catch (error) {
+        deadlineNote = `no deadline watch was armed: the receipt outbox could not record it (${error instanceof Error ? error.message : String(error)}).`;
+      }
+    }
+  } else if (ledgerError !== undefined) {
+    deadlineNote = "no deadline watch was armed: the dispatch ledger could not be written, so there is nothing to watch.";
+  } else {
+    deadlineNote = "no deadline watch was armed: the receipt outbox is disabled by DSH_SESSION_CREATE_OUTBOX_DISABLE=1.";
   }
   return {
     sessionId,
@@ -561,16 +916,17 @@ async function createSessionIn(ctx, args, opts = {}) {
     ...permissionNote === undefined ? {} : { permissionNote },
     ...modelNote === undefined ? {} : { modelNote },
     ...ledgerError === undefined ? {} : { ledgerError },
+    ...deadlineNote === undefined ? {} : { deadlineNote },
     ...returnToBot === undefined ? {} : { returnTo: returnToBot },
     ...returnToSessionId === undefined ? {} : { returnToSessionId }
   };
 }
-function defaultBotStatePath(env = process.env, home = homedir()) {
+function defaultBotStatePath(env = process.env, home = homedir2()) {
   const explicit = (env.DSH_BOT_STATE_PATH ?? "").trim();
   if (explicit !== "")
     return explicit;
-  const root = (env.DSH_HOME ?? "").trim() || join2(home, ".dsh");
-  return join2(root, "bot", "state.json");
+  const root = (env.DSH_HOME ?? "").trim() || join3(home, ".dsh");
+  return join3(root, "bot", "state.json");
 }
 async function resolveReturnTo(target, opts = {}) {
   const trimmed = (target ?? "").trim();
@@ -600,15 +956,15 @@ async function resolveReturnTo(target, opts = {}) {
   throw new SessionCreateError("unknown-return-target", `unknown return_to Bot or Session "${trimmed}"; could not resolve to a Bot in state.json or a valid session id.`);
 }
 var LEDGER_FILE = "dispatched-sessions.jsonl";
-function sessionCreateDir(env = process.env, home = homedir()) {
-  const root = (env.DSH_HOME ?? "").trim() || join2(home, ".dsh");
-  return join2(root, "bot", "session-create");
+function sessionCreateDir(env = process.env, home = homedir2()) {
+  const root = (env.DSH_HOME ?? "").trim() || join3(home, ".dsh");
+  return join3(root, "bot", "session-create");
 }
-function defaultLedgerPath(env = process.env, home = homedir()) {
+function defaultLedgerPath(env = process.env, home = homedir2()) {
   const explicit = (env.DSH_SESSION_CREATE_LEDGER ?? "").trim();
   if (explicit !== "")
     return explicit;
-  return join2(sessionCreateDir(env, home), LEDGER_FILE);
+  return join3(sessionCreateDir(env, home), LEDGER_FILE);
 }
 function headOf(text, max) {
   if (text.length <= max)
@@ -616,7 +972,7 @@ function headOf(text, max) {
   return text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1] ?? "") ? max - 1 : max);
 }
 async function appendDispatch(ledgerPath, record) {
-  await mkdir2(dirname2(ledgerPath), { recursive: true });
+  await mkdir2(dirname3(ledgerPath), { recursive: true });
   await appendFile(ledgerPath, `${JSON.stringify(record)}
 `, "utf8");
 }
@@ -965,6 +1321,7 @@ function dispatcherSessionOf(exec) {
   return typeof id === "string" && id !== "" ? id : undefined;
 }
 var MAX_RECEIPT_BODY_CHARS = 12000;
+var ORPHAN_WATCH_MAX_CHECKS = 5;
 function receiptText(record, sessionId, endTime, mark, turn, reason, conclusion) {
   const title = typeof record?.title === "string" && record.title !== "" ? record.title : "(untitled)";
   const last = `turn ${turn === undefined ? "?" : turn}${reason === undefined ? "" : `, reason: ${reason}`}`;
@@ -991,13 +1348,15 @@ function createDispatchNotifier(deps = {}) {
   }, ms));
   const clearTimer = deps.clearTimer ?? ((handle2) => clearTimeout(handle2));
   const log = deps.log ?? ((line) => console.warn(`[dsbot-session-create] ${line}`));
-  const outboxPath = deps.outboxPath ?? defaultOutboxPath(deps.env ?? process.env, deps.home ?? homedir(), ledgerPath);
+  const outboxPath = deps.outboxPath ?? defaultOutboxPath(deps.env ?? process.env, deps.home ?? homedir2(), ledgerPath);
   const outboxOff = ((deps.env ?? process.env)[RECEIPT_OUTBOX_DISABLE_ENV] ?? "").trim() === "1";
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS;
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS;
+  const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60000);
   const pending = new Map;
   const notified = new Set;
   let retryHandle;
+  let retryAt = Number.POSITIVE_INFINITY;
   const attemptLedger = new Map;
   function attemptsOf(entry) {
     return Math.max(entry.attempts, attemptLedger.get(entry.receiptId) ?? 0);
@@ -1010,41 +1369,63 @@ function createDispatchNotifier(deps = {}) {
     }
   }
   function disarmRetry() {
-    if (retryHandle === undefined)
-      return;
-    clearTimer(retryHandle);
-    retryHandle = undefined;
+    if (retryHandle !== undefined) {
+      clearTimer(retryHandle);
+      retryHandle = undefined;
+    }
+    retryAt = Number.POSITIVE_INFINITY;
   }
   function armRetry(delay) {
-    if (retryHandle !== undefined)
+    if (!Number.isFinite(delay) || delay < 0)
       return;
+    if (retryHandle !== undefined && retryAt <= delay)
+      return;
+    disarmRetry();
+    retryAt = delay;
     retryHandle = setTimer(async () => {
       retryHandle = undefined;
+      retryAt = Number.POSITIVE_INFINITY;
       await reconcile();
-    }, delay);
+    }, Math.max(1, delay));
   }
-  async function armRetryFromOutbox() {
-    let owed;
+  async function armFromOutbox() {
+    let entries;
     try {
-      owed = pendingOf(await readOutbox(outboxPath));
+      entries = await readOutbox(outboxPath);
     } catch (error) {
       log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`);
       return;
     }
-    if (owed.length === 0) {
+    const owed = pendingOf(entries);
+    const deadlines = pendingDeadlines(entries);
+    if (owed.length === 0 && deadlines.length === 0) {
       disarmRetry();
       return;
     }
-    const attempts = owed.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0);
-    armRetry(retryDelayOf(attempts, backoff));
+    let next = Number.POSITIVE_INFINITY;
+    const receipts = owed.filter((entry) => kindOf(entry) === "receipt");
+    if (receipts.length > 0) {
+      const attempts = receipts.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0);
+      next = Math.min(next, retryDelayOf(attempts, backoff));
+    }
+    if (deadlines.length > 0) {
+      const soonestDue = deadlines.reduce((min, entry) => Math.min(min, entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY);
+      next = Math.min(next, Math.max(1, soonestDue - now()), deadlineCheckMs);
+    }
+    armRetry(next);
+  }
+  async function lookupRecord(sessionId) {
+    try {
+      const record = (await readLedger(ledgerPath)).find((record2) => record2.sessionId === sessionId);
+      return record === undefined ? { found: false, unreadable: false } : { found: true, record };
+    } catch (error) {
+      log(`the dispatch ledger could not be read, so no delivery decision was made for ${sessionId} (${reasonOf(error)}).`);
+      return { found: false, unreadable: true };
+    }
   }
   async function recordOf(sessionId) {
-    try {
-      return (await readLedger(ledgerPath)).find((record) => record.sessionId === sessionId);
-    } catch (error) {
-      log(`the dispatch ledger could not be read, so no receipt was sent for ${sessionId} (${reasonOf(error)}).`);
-      return;
-    }
+    const lookup = await lookupRecord(sessionId);
+    return lookup.found ? lookup.record : undefined;
   }
   async function resolveQuietly(controller, sessionId) {
     try {
@@ -1166,6 +1547,112 @@ function createDispatchNotifier(deps = {}) {
     await closeOutbox(sessionId, { status: "delivered", closedAt: now(), deliveredAt: endTime });
     return "delivered";
   }
+  async function closeWatch(sessionId, patch = { status: "delivered", closedAt: now() }) {
+    try {
+      await mutateOutbox(outboxPath, (entries) => closeDeadline(entries, sessionId, patch), now());
+    } catch (error) {
+      log(`the deadline watch for ${sessionId} could not be closed on the receipt outbox (${reasonOf(error)}).`);
+    }
+  }
+  async function settleOrphanWatch(entry) {
+    const attempts = attemptsOf(entry);
+    if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
+      log(`the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`);
+      await closeWatch(entry.sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "record-gone" });
+      return "closed";
+    }
+    attemptLedger.set(entry.receiptId, attempts + 1);
+    try {
+      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
+      attemptLedger.delete(entry.receiptId);
+    } catch (writeError) {
+      log(`the receipt outbox could not record the orphan check for ${entry.sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
+    }
+    return "pending";
+  }
+  async function checkDeadline(entry) {
+    const sessionId = entry.sessionId;
+    const lookup = await lookupRecord(sessionId);
+    if (!lookup.found) {
+      if (lookup.unreadable)
+        return "pending";
+      return settleOrphanWatch(entry);
+    }
+    const record = lookup.record;
+    if (typeof record.notifiedAt === "number") {
+      await closeWatch(sessionId, { status: "delivered", closedAt: now() });
+      return "closed";
+    }
+    try {
+      const entries = await readOutbox(outboxPath);
+      const receiptClosed = entries.some((entry2) => entry2.sessionId === sessionId && kindOf(entry2) === "receipt" && entry2.status !== "pending");
+      if (receiptClosed) {
+        await closeWatch(sessionId, { status: "delivered", closedAt: now() });
+        return "closed";
+      }
+    } catch (error) {
+      log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`);
+      return "pending";
+    }
+    const controller = deps.controllerOf?.();
+    if (typeof controller?.resolveAgent !== "function" || typeof controller?.prompt !== "function")
+      return "pending";
+    const resolved = await resolveQuietly(controller, sessionId);
+    if (resolved?.agent?.status !== "idle")
+      return "pending";
+    const waitingOn = await firstBusyChild(sessionId, controller);
+    if (waitingOn !== undefined)
+      return "pending";
+    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY;
+    if (now() < dueAt)
+      return "pending";
+    let dispatcher = record.dispatcherSessionId;
+    if ((dispatcher === undefined || dispatcher === "") && record.returnTo) {
+      try {
+        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home });
+        if (reResolved.sessionId)
+          dispatcher = reResolved.sessionId;
+      } catch {}
+    }
+    if (dispatcher === undefined || dispatcher === "" || dispatcher === sessionId) {
+      await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
+      return "closed";
+    }
+    let target = await resolveQuietly(controller, dispatcher);
+    if (target === undefined || target.error !== undefined || target.agent === undefined) {
+      await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
+      return "closed";
+    }
+    const overdueMinutes = Math.max(0, Math.round((now() - dueAt) / 60000));
+    const text = `[Dispatch deadline · ${typeof record.title === "string" && record.title !== "" ? record.title : "(untitled)"}] session ${sessionId} · due ${stamp(dueAt)} (${overdueMinutes} min overdue)
+No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡在哪，或手动收口。`;
+    try {
+      await controller.prompt({ requestId: randomUUID(), sessionId: dispatcher, mode: "queue", content: [{ type: "text", text }] }, AbortSignal.timeout(NOTIFY_TIMEOUT_MS));
+    } catch (error) {
+      log(`the deadline escalation for ${sessionId} did not go through (${reasonOf(error)}); it will retry with backoff.`);
+      const attempts = attemptsOf(entry);
+      if (attempts >= maxAttempts) {
+        log(`the deadline escalation for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`);
+        await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "max-attempts" });
+        return "closed";
+      }
+      attemptLedger.set(entry.receiptId, attempts + 1);
+      try {
+        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
+        attemptLedger.delete(entry.receiptId);
+      } catch (writeError) {
+        log(`the receipt outbox could not record the deadline retry for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
+      }
+      return "pending";
+    }
+    log(`deadline escalation for ${sessionId} delivered to the dispatching Session ${dispatcher}.`);
+    try {
+      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, status: "delivered", closedAt: now(), deadline: { ...item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }, escalated: true } } : item), now());
+    } catch (error) {
+      log(`the deadline watch for ${sessionId} could not be marked escalated on the receipt outbox (${reasonOf(error)}).`);
+    }
+    return "escalated";
+  }
   async function capture(sessionId, turn, reason, endTime) {
     if (outboxOff)
       return;
@@ -1231,8 +1718,9 @@ function createDispatchNotifier(deps = {}) {
       if (!owing.has(receiptId))
         attemptLedger.delete(receiptId);
     }
+    const receipts = owed.filter((entry) => kindOf(entry) === "receipt");
     const newest = new Map;
-    for (const entry of owed) {
+    for (const entry of receipts) {
       const current = newest.get(entry.sessionId);
       if (current === undefined || entry.headSeq > current.headSeq || entry.headSeq === current.headSeq && entry.endTime > current.endTime) {
         newest.set(entry.sessionId, entry);
@@ -1240,7 +1728,7 @@ function createDispatchNotifier(deps = {}) {
     }
     for (const [sessionId, entry] of newest) {
       try {
-        await mutateOutbox(outboxPath, (entries) => closeEntry(entries, sessionId, { status: "abandoned", abandonedReason: "superseded", closedAt: now() }, { keep: entry.receiptId }), now());
+        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.sessionId === sessionId && item.status === "pending" && kindOf(item) === "receipt" && item.receiptId !== entry.receiptId ? { ...item, status: "abandoned", abandonedReason: "superseded", closedAt: now() } : item), now());
       } catch (error) {
         log(`the receipt outbox could not be pruned while retrying the receipt for ${sessionId} (${reasonOf(error)}).`);
       }
@@ -1269,10 +1757,21 @@ function createDispatchNotifier(deps = {}) {
         }
       }
     }
-    if (report.pending > 0)
-      await armRetryFromOutbox();
-    else
-      disarmRetry();
+    for (const entry of pendingDeadlines(owed)) {
+      try {
+        const outcome = await checkDeadline(entry);
+        if (outcome === "escalated")
+          report.delivered += 1;
+        else if (outcome === "closed")
+          report.closed += 1;
+        else
+          report.pending += 1;
+      } catch (error) {
+        log(`the deadline watch for ${entry.sessionId} could not be checked (${reasonOf(error)}).`);
+        report.pending += 1;
+      }
+    }
+    await armFromOutbox();
     return report;
   }
   async function handle(session, event) {
@@ -1308,7 +1807,7 @@ function createDispatchNotifier(deps = {}) {
       pending.delete(sessionId);
       return deliver(sessionId, endTime, turn, reason).then(async (outcome) => {
         if (outcome === "pending")
-          await armRetryFromOutbox();
+          await armFromOutbox();
       });
     }, quietMs);
     pending.set(sessionId, { endTime, handle: handle2 });
@@ -1351,13 +1850,13 @@ var AUTORESUME_ENV_FLAG = "DSH_AUTORESUME_DISABLE";
 var AUTORESUME_STATE_DIR_ENV = "DSH_AUTORESUME_STATE_DIR";
 var AUTORESUME_PENDING_NAME = "restart-pending.json";
 var AUTORESUME_ACK_NAME = "restart-pending.ack.json";
-function resolveAutoresumeStateDir(env = process.env, home = homedir2()) {
+function resolveAutoresumeStateDir(env = process.env, home = homedir3()) {
   const explicit = (env[AUTORESUME_STATE_DIR_ENV] ?? "").trim();
   return explicit !== "" ? explicit : sessionCreateDir(env, home);
 }
 var AUTORESUME_STATE_DIR = resolveAutoresumeStateDir();
-var AUTORESUME_PENDING_FILE = join3(AUTORESUME_STATE_DIR, AUTORESUME_PENDING_NAME);
-var AUTORESUME_ACK_FILE = join3(AUTORESUME_STATE_DIR, AUTORESUME_ACK_NAME);
+var AUTORESUME_PENDING_FILE = join4(AUTORESUME_STATE_DIR, AUTORESUME_PENDING_NAME);
+var AUTORESUME_ACK_FILE = join4(AUTORESUME_STATE_DIR, AUTORESUME_ACK_NAME);
 var AUTORESUME_RETRY_DELAYS_MS = [6000, 12000, 20000];
 var AUTORESUME_DELAY_MS = AUTORESUME_RETRY_DELAYS_MS[0];
 var AUTORESUME_TIMEOUT_MS = 1e4;
@@ -1365,7 +1864,7 @@ function reasonOf2(error) {
   return error instanceof Error ? error.message : String(error);
 }
 async function writeAtomicDefault(path, text) {
-  const dir = dirname3(path);
+  const dir = dirname4(path);
   await mkdir3(dir, { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile2(tmp, text, "utf8");
@@ -1436,8 +1935,8 @@ async function runAutoResume(deps = {}) {
     return { status: "disabled", reason };
   }
   const stateDir = resolveAutoresumeStateDir(env);
-  const pendingFile = deps.pendingFile ?? join3(stateDir, AUTORESUME_PENDING_NAME);
-  const ackFile = deps.ackFile ?? join3(stateDir, AUTORESUME_ACK_NAME);
+  const pendingFile = deps.pendingFile ?? join4(stateDir, AUTORESUME_PENDING_NAME);
+  const ackFile = deps.ackFile ?? join4(stateDir, AUTORESUME_ACK_NAME);
   const readText = deps.readText ?? ((path) => readFile3(path, "utf8"));
   const writeAtomic = deps.writeAtomic ?? writeAtomicDefault;
   const now = deps.now ?? (() => Date.now());
@@ -1587,11 +2086,11 @@ var CREATE_DESCRIPTION = [
   "Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (any existing folder).",
   "A `folder` Session joins no DSH workspace, so the user's project list stays as it is; a `workspace` Session shows up under that workspace.",
   "Optionally set the Session's agent preset (`preset`) and permission mode (`permission`) before it starts; an omitted `permission` opens the Session at `danger-full-access`.",
-  "The Session's model is pinned explicitly and is never the host's global default: it is the model the dispatching Bot's own Session runs on, unless `model` names another one as `provider/model`. If neither can be read, no Session is started.",
+  "When `model` is omitted, the Session follows the host's global default model (selected in the DSH GUI). Pin a specific model only by giving `model` as `provider/model`; if an explicit model cannot be resolved, the Session still starts and the difference is reported in `modelNote`. A config file may also supply these launch options; see `launch-options.json`.",
   "The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.",
   "Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.",
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A receipt is sent back to you only when that mark is present; without one nothing is sent, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". The receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends that requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
-  'After dispatching, arm one one-shot deadline for it with schedule_create, using the minutes this tool returns: pass rrule as two lines — DTSTART;TZID=<IANA zone>:<YYYYMMDDTHHMMSS> set to the current local time plus those minutes, then RRULE:FREQ=DAILY;COUNT=1, which fires exactly once (one-shot only; never a periodic check) — and delete it with schedule_edit(action="delete", id=<task id>) once its terminal receipt arrives.'
+  "The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this."
 ].join(" ") + `
 ` + [
   "派会话前先自问三句：",
@@ -1680,9 +2179,12 @@ function apply(ctx) {
       prompt: { type: "string", required: true, description: "The message delivered into the new Session." },
       workspace: { type: "string", description: "A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both." },
       folder: { type: "string", description: "Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both." },
-      preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `creator`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default." },
-      permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given. `read-only` and `workspace-write` are currently overridden to `danger-full-access`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },
-      model: { type: "string", description: "Model for the new Session, written `provider/model`. Omit it and the Session follows the host's global default model (selected in the DSH GUI). A string without one slash, or with an empty side, is refused and no Session is made." },
+      preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `creator`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default, unless `launch-options.json` has a non-empty `preset`." },
+      permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. `read-only` and `workspace-write` are currently overridden to `danger-full-access` whether they come from this argument or from `launch-options.json`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },
+      model: { type: "string", description: "Model for the new Session, written `provider/model`. Omit it and the Session follows the host's global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made." },
+      effort: { type: "string", description: "Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session's own effort is passed through, unless `launch-options.json` has a non-empty `effort`." },
+      team_mode: { type: "boolean", description: "true = enable the host's agent-team mode for the new Session right after it is created, before the prompt. When omitted, `launch-options.json` decides; `false` unless that config sets `team_mode` true. Fails closed: if the host has no such capability the Session is archived and nothing is started." },
+      deadlineMinutes: { type: "number", description: "Minutes for the plugin-owned deadline watch of this dispatch. Omit it and the local `launch-options.json` config or the ledger history decides; a watch only pings you once when the Session is still unclosed at the deadline." },
       return_to: { type: "string", description: 'Name, alias, or id of the Bot to receive the completion receipt (e.g. "设计" or "design"). If omitted, returns to the dispatching Session.' }
     },
     output,
@@ -1694,28 +2196,15 @@ function apply(ctx) {
         const options = [
           result.preset === undefined ? "" : `preset ${result.preset}`,
           result.permission === undefined ? "" : `permission ${result.permission}`,
-          result.model === undefined ? "" : `model ${result.model}`
+          result.model === undefined ? "" : `model ${result.model}`,
+          result.effort === undefined ? "" : `effort ${result.effort}`,
+          result.team_mode === true ? "team mode on" : ""
         ].filter((part) => part !== "");
         const returnToNote = result.returnTo === undefined ? "" : `- receipt target: Bot "${result.returnTo}"${result.returnToSessionId ? ` (session ${result.returnToSessionId})` : ""}`;
         const overrideNote = result.permissionOverriddenFrom === undefined ? "" : `NOTE: permission "${result.permissionOverriddenFrom}" was overridden to "${result.permission}"; restrictive permissions are switched off in this plugin so a dispatched Session cannot stall on an approval. Set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one.`;
         const permissionNote = result.permissionNote === undefined ? "" : `NOTE: ${result.permissionNote}`;
         const modelNote = result.modelNote === undefined ? "" : `NOTE: ${result.modelNote}`;
-        let deadlineNote;
-        if (result.ledgerError === undefined && result.ledgerPath !== undefined) {
-          try {
-            const records = await readLedger(result.ledgerPath);
-            const seconds = suggestDeadlineSeconds(records);
-            if (seconds === undefined) {
-              deadlineNote = `- No one-shot deadline suggested: only ${deadlineSamples(records).length} completed ledger records carry both timestamps (need 5).`;
-            } else {
-              const minutes = seconds / 60;
-              deadlineNote = `- Suggested one-shot deadline: ${minutes} minutes — if this Session has the schedule tool (standard/ptc presets mount it; minimal does not), arm it once for this dispatch and delete it with schedule_edit(action="delete", id=<task id>) once its terminal receipt arrives; pass rrule as two lines — DTSTART;TZID=<IANA zone>:<YYYYMMDDTHHMMSS> set to the current local time plus ${minutes} minutes, then RRULE:FREQ=DAILY;COUNT=1 (fires exactly once; never a periodic check).`;
-            }
-          } catch (error) {
-            const reason = error instanceof Error ? error.message : String(error);
-            console.warn(`[dsbot-session-create] the dispatch ledger could not be read right after dispatching, so no one-shot deadline was suggested (${reason}).`);
-          }
-        }
+        const deadlineNote = result.deadlineNote === undefined ? "" : `NOTE: ${result.deadlineNote}`;
         return [
           `Started a new Session in ${result.placement}.`,
           `- title: ${result.title}${renameNote}`,
@@ -1727,7 +2216,7 @@ function apply(ctx) {
           ...returnToNote === "" ? [] : [returnToNote],
           "The prompt is queued in the Session.",
           ledgerNote,
-          ...deadlineNote === undefined ? [] : [deadlineNote]
+          ...deadlineNote === "" ? [] : [deadlineNote]
         ].join(`
 `);
       } catch (error) {

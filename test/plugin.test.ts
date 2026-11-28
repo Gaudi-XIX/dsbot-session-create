@@ -21,6 +21,10 @@ const previousLedger = process.env.DSH_SESSION_CREATE_LEDGER
 // 既不读真宿主留下的收件箱，也不与别的测试共用 .tmp 里同一份账。
 const AMBIENT_OUTBOX = join(TMP_ROOT, 'plugin-test-outbox.json')
 const previousOutbox = process.env.DSH_SESSION_CREATE_OUTBOX
+// 启动选项配置（src/config.ts）：首次加载会在配置落点写一份注释模板。冒烟测试把它指到 .tmp 下，
+// 不许在真 $DSH_HOME 里留东西。
+const AMBIENT_LAUNCH_OPTIONS = join(TMP_ROOT, 'plugin-test-launch-options.json')
+const previousLaunchOptions = process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS
 // 启动自检（src/autoresume.ts）默认会在 apply() 后延迟 6 秒读真盘并投递。冒烟测试不许碰真会话，
 // 整段跑在关闭开关下：apply() 连定时器都不会注册。
 const previousAutoResume = process.env.DSH_AUTORESUME_DISABLE
@@ -83,8 +87,10 @@ beforeAll(async () => {
   await mkdir(TMP_ROOT, { recursive: true })
   await rm(AMBIENT_LEDGER, { force: true })
   await rm(AMBIENT_OUTBOX, { force: true })
+  await rm(AMBIENT_LAUNCH_OPTIONS, { force: true })
   process.env.DSH_SESSION_CREATE_LEDGER = AMBIENT_LEDGER
   process.env.DSH_SESSION_CREATE_OUTBOX = AMBIENT_OUTBOX
+  process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS = AMBIENT_LAUNCH_OPTIONS
   process.env.DSH_AUTORESUME_DISABLE = '1'
 })
 
@@ -93,10 +99,13 @@ afterAll(async () => {
   else process.env.DSH_SESSION_CREATE_LEDGER = previousLedger
   if (previousOutbox === undefined) delete process.env.DSH_SESSION_CREATE_OUTBOX
   else process.env.DSH_SESSION_CREATE_OUTBOX = previousOutbox
+  if (previousLaunchOptions === undefined) delete process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS
+  else process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS = previousLaunchOptions
   if (previousAutoResume === undefined) delete process.env.DSH_AUTORESUME_DISABLE
   else process.env.DSH_AUTORESUME_DISABLE = previousAutoResume
   await rm(AMBIENT_LEDGER, { force: true })
   await rm(AMBIENT_OUTBOX, { force: true })
+  await rm(AMBIENT_LAUNCH_OPTIONS, { force: true })
 })
 
 describe('插件清单', () => {
@@ -113,11 +122,24 @@ describe('插件清单', () => {
   test('create_session 参数齐全且必填项正确', () => {
     const { spec } = load()
     expect(spec.name).toBe('create_session')
-    expect(Object.keys(spec.parameters).sort()).toEqual(['folder', 'model', 'permission', 'preset', 'prompt', 'return_to', 'title', 'workspace'])
+    expect(Object.keys(spec.parameters).sort()).toEqual(['deadlineMinutes', 'effort', 'folder', 'model', 'permission', 'preset', 'prompt', 'return_to', 'team_mode', 'title', 'workspace'])
     expect(spec.parameters.title.required).toBe(true)
     expect(spec.parameters.prompt.required).toBe(true)
     expect(spec.parameters.workspace.required).toBeUndefined()
     expect(spec.parameters.folder.required).toBeUndefined()
+    expect(spec.parameters.deadlineMinutes.type).toBe('number')
+    expect(spec.parameters.team_mode.type).toBe('boolean')
+    expect(spec.parameters.effort.type).toBe('string')
+  })
+
+  // 负向断言：deadline 兜底已改成插件自管，派活方不再被要求建/删调度任务。
+  // 这两条字符串一旦回到工具说明或工具返回里，说明旧口径回潮，必须变红。
+  test('create_session 的工具说明不再要求派活方自建 schedule', () => {
+    const { spec } = load()
+    expect(spec.description).toContain('The plugin owns a deadline fallback for each dispatch')
+    expect(spec.description).not.toContain('schedule_create')
+    expect(spec.description).not.toContain('schedule_edit')
+    expect(spec.description).not.toContain('RRULE:FREQ=DAILY')
   })
 })
 
