@@ -1,12 +1,15 @@
 """Regenerate the build/test stats lines in README.md and CHANGELOG.md.
 
-Runs `bun run build` and `bun test`, parses the readings, and rewrites the
-stats lines in place. `--check` compares without writing and exits 1 on drift.
+Runs `bun run build` and `bun test`, parses the readings, and rewrites the two
+stats lines in place. `--check` compares without touching any tracked file: it
+builds into `.tmp/` and exits 1 on drift, including when the committed
+`index.js` no longer matches a fresh build of `src/`.
 Resolve bun from PATH or the BUN environment variable.
 """
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -17,7 +20,10 @@ from datetime import date
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
-CURRENT_ENTRY = "## 0.12.0"
+PACKAGE = os.path.join(ROOT, "package.json")
+BUILT = os.path.join(ROOT, "index.js")
+DATE_TOKEN = "\x01DATE\x01"
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def run(cmd):
@@ -37,12 +43,44 @@ def grab(pattern, text, label):
     return match.groups()
 
 
-def collect():
+def package_version():
+    with open(PACKAGE, "r", encoding="utf-8") as handle:
+        return json.load(handle)["version"]
+
+
+def bun_path():
     bun = shutil.which(os.environ.get("BUN", "bun"))
     if not bun:
         sys.exit("bun not found on PATH; set BUN=<path-to-bun>")
+    return bun
 
-    run([bun, "run", "build"])
+
+def build(bun, check):
+    """Return (bytes, stale). In check mode nothing tracked is written."""
+    if not check:
+        run([bun, "run", "build"])
+        with open(BUILT, "rb") as handle:
+            return handle.read(), False
+
+    scratch = os.path.join(ROOT, ".tmp")
+    os.makedirs(scratch, exist_ok=True)
+    fresh = os.path.join(scratch, "doc-stats-check.js")
+    try:
+        run([bun, "build", "src/index.ts", "--target=node", "--format=esm",
+             "--outfile=%s" % fresh, "--external", "@deepseek-ai/dsh-tools"])
+        with open(fresh, "rb") as handle:
+            fresh_bytes = handle.read()
+    finally:
+        if os.path.exists(fresh):
+            os.remove(fresh)
+    with open(BUILT, "rb") as handle:
+        committed = handle.read()
+    return fresh_bytes, fresh_bytes != committed
+
+
+def collect(check):
+    bun = bun_path()
+    blob, stale = build(bun, check)
     _, test_err = run([bun, "test"])
     bun_version, _ = run([bun, "--version"])
     bun_version = bun_version.strip()
@@ -52,7 +90,6 @@ def collect():
     (expects,) = grab(r"^\s*(\d+) expect\(\) calls$", test_err, "expect count")
     (tests, files) = grab(r"Ran (\d+) tests across (\d+) files", test_err, "file count")
 
-    blob = open(os.path.join(ROOT, "index.js"), "rb").read()
     return {
         "date": date.today().isoformat(),
         "bun": bun_version,
@@ -62,10 +99,11 @@ def collect():
         "tests": tests,
         "files": files,
         "bytes": f"{len(blob):,}",
-        "kb": f"{len(blob) / 1024:.2f}",
+        "kb": f"{len(blob) / 1000:.2f}",
         "sha": hashlib.sha256(blob).hexdigest(),
         "needs_user": str(blob.count(b"[NEEDS USER]")),
         "set_interval": str(blob.count(b"setInterval(")),
+        "stale": stale,
     }
 
 
@@ -79,7 +117,7 @@ README_RULES = [
         "- `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（{bytes} B / sha256 {sha}）。",
     ),
     (
-        r"^- `bun test`：\d+ pass / \d+ fail / \d+ 次断言，\d+ 个文件（bun [\d.]+）。",
+        r"^- `bun test`：\d+ pass / \d+ fail / \d+ 次断言，\d+ 个文件（bun [\d.]+）。$",
         "- `bun test`：{pass} pass / {fail} fail / {expect} 次断言，{files} 个文件（bun {bun}）。",
     ),
 ]
@@ -106,46 +144,61 @@ def plan_updates(lines, rules, bounds=None):
 
 def load_lines(path):
     with open(path, "r", encoding="utf-8", newline="") as handle:
-        return handle.read().split("\n")
+        raw = handle.read()
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    return [line.rstrip("\r") for line in raw.split(eol)], eol
+
+
+def find_entry_bounds(lines, heading):
+    """Bounds of the one version block whose heading is exactly `heading`."""
+    def is_heading(line):
+        return line == heading or line.startswith(heading + " ") or line.startswith(heading + " ·")
+
+    starts = [i for i, line in enumerate(lines) if is_heading(line)]
+    if len(starts) != 1:
+        sys.exit("CHANGELOG: expected exactly 1 heading %r, found %d" % (heading, len(starts)))
+    start = starts[0]
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("## "):
+            end = i
+            break
+    return start, end
 
 
 STATS = {}
 
 
-def find_entry_bounds(lines):
-    start = None
-    end = len(lines)
-    for i, line in enumerate(lines):
-        if line.startswith(CURRENT_ENTRY):
-            start = i
-        elif start is not None and line.startswith("## "):
-            end = i
-            break
-    if start is None:
-        sys.exit("CHANGELOG: %s block not found" % CURRENT_ENTRY)
-    return start, end
+def undated(line):
+    return DATE_RE.sub(DATE_TOKEN, line)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true", help="compare only, exit 1 on drift")
+    parser.add_argument("--check", action="store_true", help="compare only; exit 1 on drift")
     args = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    STATS.update(collect())
+    STATS.update(collect(args.check))
+    stale = STATS.pop("stale")
+    heading = "## %s" % package_version()
 
-    readme_lines = load_lines(README)
-    changelog_lines = load_lines(CHANGELOG)
-    entry = find_entry_bounds(changelog_lines)
+    readme_lines, readme_eol = load_lines(README)
+    changelog_lines, changelog_eol = load_lines(CHANGELOG)
+    entry = find_entry_bounds(changelog_lines, heading)
 
     jobs = [
-        (README, readme_lines, plan_updates(readme_lines, README_RULES)),
-        (CHANGELOG, changelog_lines, plan_updates(changelog_lines, [(CHANGELOG_ANCHOR, CHANGELOG_REPLACEMENT)], entry)),
+        (README, readme_lines, readme_eol, plan_updates(readme_lines, README_RULES)),
+        (CHANGELOG, changelog_lines, changelog_eol,
+         plan_updates(changelog_lines, [(CHANGELOG_ANCHOR, CHANGELOG_REPLACEMENT)], entry)),
     ]
 
-    drift = False
-    for path, lines, plan in jobs:
+    drift = stale
+    if stale:
+        print("%s is stale: a fresh build of src/ differs from the committed artifact" % BUILT)
+    for path, lines, _, plan in jobs:
         for idx, new in plan:
-            same = lines[idx] == new
+            same = undated(lines[idx]) == undated(new)
             drift = drift or not same
             print("%s:%d %s" % (path, idx + 1, "ok" if same else "drift"))
             if not same:
@@ -156,10 +209,16 @@ def main():
     if args.check:
         sys.exit(1 if drift else 0)
 
-    for path, lines in ((README, readme_lines), (CHANGELOG, changelog_lines)):
-        with open(path, "w", encoding="utf-8", newline="") as handle:
-            handle.write("\n".join(lines))
-    print("updated %s and %s" % (README, CHANGELOG))
+    if drift:
+        scratch_dir = os.path.join(ROOT, ".tmp")
+        os.makedirs(scratch_dir, exist_ok=True)
+        for path, lines, eol in ((README, readme_lines, readme_eol),
+                                 (CHANGELOG, changelog_lines, changelog_eol)):
+            scratch = os.path.join(scratch_dir, "%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+            with open(scratch, "w", encoding="utf-8", newline="") as handle:
+                handle.write(eol.join(lines))
+            os.replace(scratch, path)
+    print("%s %s and %s" % ("updated" if drift else "unchanged:", README, CHANGELOG))
 
 
 if __name__ == "__main__":
