@@ -278,7 +278,7 @@ node <某个 node_modules>/typescript/bin/tsc --noEmit -p . --typeRoots <同一�
 
 **已验证（2026-11-28 实测，由 scripts/doc-stats.py 生成）**
 
-- `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（85,984 B / sha256 1ccc58af623bc3c1757fd0a4283370e3ff4f6b70e3a80da5b9a48da9a4cebaee）。
+- `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（86,590 B / sha256 f437c05bc123f82aaffe632ad70c61109a2d1bd1bbc520cf64769cf3cde2088b）。
 - `bun test`：230 pass / 0 fail / 839 次断言，6 个文件（bun 1.3.13）。
 - `tsc --noEmit -p . --typeRoots <现成的 node_modules>/@types`（借一份现成的 `typescript` 与 `@types/node`，见「开发」）：0 个错误。**不带 `--typeRoots` 会报 `error TS2688: Cannot find type definition file for 'node'.` 并退出码 2**——本仓没有自己的 `node_modules`。
 - 0.2.0 那份构建的**描述文本确实在真实宿主里加载过**：宿主会话的工具表里 `create_session` 带上了 `model` 参数与 `auto` 权限段（`never the host's global default`、`DSBOT_ALLOW_RESTRICTIVE_PERMISSION`），说明 profile 挂的就是本仓的 `index.js`。0.4.0、0.5.0 与 0.6.0 的改动都要重启宿主之后才生效（重启只能由用户执行）。

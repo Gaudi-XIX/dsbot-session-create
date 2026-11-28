@@ -998,6 +998,10 @@ function createDispatchNotifier(deps = {}) {
   const pending = new Map;
   const notified = new Set;
   let retryHandle;
+  const attemptLedger = new Map;
+  function attemptsOf(entry) {
+    return Math.max(entry.attempts, attemptLedger.get(entry.receiptId) ?? 0);
+  }
   async function closeOutbox(sessionId, patch, options = {}) {
     try {
       await mutateOutbox(outboxPath, (entries) => closeEntry(entries, sessionId, patch, options), now());
@@ -1031,7 +1035,7 @@ function createDispatchNotifier(deps = {}) {
       disarmRetry();
       return;
     }
-    const attempts = owed.reduce((most, entry) => Math.max(most, entry.attempts), 0);
+    const attempts = owed.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0);
     armRetry(retryDelayOf(attempts, backoff));
   }
   async function recordOf(sessionId) {
@@ -1218,8 +1222,14 @@ function createDispatchNotifier(deps = {}) {
       return report;
     }
     if (owed.length === 0) {
+      attemptLedger.clear();
       disarmRetry();
       return report;
+    }
+    const owing = new Set(owed.map((entry) => entry.receiptId));
+    for (const receiptId of [...attemptLedger.keys()]) {
+      if (!owing.has(receiptId))
+        attemptLedger.delete(receiptId);
     }
     const newest = new Map;
     for (const entry of owed) {
@@ -1234,8 +1244,9 @@ function createDispatchNotifier(deps = {}) {
       } catch (error) {
         log(`the receipt outbox could not be pruned while retrying the receipt for ${sessionId} (${reasonOf(error)}).`);
       }
-      if (entry.attempts >= maxAttempts) {
-        log(`the receipt for ${sessionId} was retried ${entry.attempts} times without going through; giving up (max-attempts).`);
+      const attempts = attemptsOf(entry);
+      if (attempts >= maxAttempts) {
+        log(`the receipt for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`);
         await closeOutbox(sessionId, { status: "abandoned", abandonedReason: "max-attempts", closedAt: now() }, { only: entry.receiptId });
         report.abandoned += 1;
         continue;
@@ -1248,10 +1259,13 @@ function createDispatchNotifier(deps = {}) {
       else {
         report.pending += 1;
         const attemptAt = now();
+        const next = attemptsOf(entry) + 1;
+        attemptLedger.set(entry.receiptId, next);
         try {
-          await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: item.attempts + 1, lastAttemptAt: attemptAt } : item), attemptAt);
+          await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, next), lastAttemptAt: attemptAt } : item), attemptAt);
+          attemptLedger.delete(entry.receiptId);
         } catch (error) {
-          log(`the receipt outbox could not record the retry for ${sessionId} (${reasonOf(error)}).`);
+          log(`the receipt outbox could not record retry ${next} for ${sessionId} (${reasonOf(error)}); the attempt count is kept in memory.`);
         }
       }
     }

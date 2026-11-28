@@ -1609,6 +1609,13 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   const notified = new Set<string>()
   // 重试定时器：一次只排一个（不同的账按当时最大的 attempts 取一档退避）。
   let retryHandle: unknown
+  // 记账写盘失败时盘上 attempts 停在旧值，而退避档与上限判定都读盘上值 —— 于是永远首档、上限永不触发。
+  // 这份进程内账记「这一单实际试了几次」（绝对次数），判定取 max(盘上值, 本账)；写盘成功即回填并清键。
+  const attemptLedger = new Map<string, number>()
+
+  function attemptsOf(entry: ReceiptEntry): number {
+    return Math.max(entry.attempts, attemptLedger.get(entry.receiptId) ?? 0)
+  }
 
   /** 收口账上这一单（还欠着的那些）。盘上失败只出声。 */
   async function closeOutbox(
@@ -1650,7 +1657,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       disarmRetry()
       return
     }
-    const attempts = owed.reduce((most, entry) => Math.max(most, entry.attempts), 0)
+    const attempts = owed.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0)
     armRetry(retryDelayOf(attempts, backoff))
   }
 
@@ -1885,8 +1892,14 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       return report
     }
     if (owed.length === 0) {
+      attemptLedger.clear()
       disarmRetry()
       return report
+    }
+    // 盘上已经不欠的（已投出、已关闭）不留账，防跨单累积。
+    const owing = new Set(owed.map(entry => entry.receiptId))
+    for (const receiptId of [...attemptLedger.keys()]) {
+      if (!owing.has(receiptId)) attemptLedger.delete(receiptId)
     }
     // 同一单只投最新的一条（headSeq 更大、或同一位置但收工更晚）。
     const newest = new Map<string, ReceiptEntry>()
@@ -1906,8 +1919,9 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       } catch (error) {
         log(`the receipt outbox could not be pruned while retrying the receipt for ${sessionId} (${reasonOf(error)}).`)
       }
-      if (entry.attempts >= maxAttempts) {
-        log(`the receipt for ${sessionId} was retried ${entry.attempts} times without going through; giving up (max-attempts).`)
+      const attempts = attemptsOf(entry)
+      if (attempts >= maxAttempts) {
+        log(`the receipt for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`)
         await closeOutbox(sessionId, { status: 'abandoned', abandonedReason: 'max-attempts', closedAt: now() }, { only: entry.receiptId })
         report.abandoned += 1
         continue
@@ -1918,19 +1932,22 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       else {
         report.pending += 1
         const attemptAt = now()
+        const next = attemptsOf(entry) + 1
+        attemptLedger.set(entry.receiptId, next)
         try {
           await mutateOutbox(
             outboxPath,
             entries =>
               entries.map(item =>
                 item.receiptId === entry.receiptId && item.status === 'pending'
-                  ? { ...item, attempts: item.attempts + 1, lastAttemptAt: attemptAt }
+                  ? { ...item, attempts: Math.max(item.attempts, next), lastAttemptAt: attemptAt }
                   : item,
               ),
             attemptAt,
           )
+          attemptLedger.delete(entry.receiptId)
         } catch (error) {
-          log(`the receipt outbox could not record the retry for ${sessionId} (${reasonOf(error)}).`)
+          log(`the receipt outbox could not record retry ${next} for ${sessionId} (${reasonOf(error)}); the attempt count is kept in memory.`)
         }
       }
     }
