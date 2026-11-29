@@ -615,8 +615,8 @@ async function applyTeamMode(
   controller: NonNullable<HostCtx['sessionController']>,
   sessionId: string,
 ): Promise<void> {
-  const setEnabled = ctx.agentTeams?.setEnabled
-  if (typeof setEnabled !== 'function') {
+  const teams = ctx.agentTeams
+  if (teams === undefined || typeof teams.setEnabled !== 'function') {
     throw new SessionCreateError('host-missing', 'this harness has no agentTeams.setEnabled, so team_mode could not be applied.')
   }
   const agent = (await controller.resolveAgent?.(sessionId))?.agent
@@ -624,7 +624,7 @@ async function applyTeamMode(
     throw new SessionCreateError('options-failed', 'the Session was made but it could not be reached to enable agent teams (session unavailable).')
   }
   try {
-    await setEnabled(agent, true)
+    await teams.setEnabled(agent, true)
   } catch (error) {
     throw new SessionCreateError('options-failed', `the Session was made but agent teams could not be enabled (${reasonOf(error)}).`)
   }

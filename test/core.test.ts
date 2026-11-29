@@ -883,6 +883,25 @@ describe('launch options：effort 只在钉模型时透传；team_mode 失败 fa
     expect(calls.prompt).toHaveLength(0)
     await rm(dir, { recursive: true, force: true })
   })
+
+  test('team_mode=true：setEnabled 必须带接收者调用（宿主实现读 this.ctx，摘下来裸调即 TypeError），连发两单都成立', async () => {
+    const seen: unknown[][] = []
+    const selfRef: unknown[] = []
+    const teams = {
+      ctx: { subagents: { rootOf: (agent: unknown) => agent } },
+      async setEnabled(agent: unknown, on: boolean) {
+        selfRef.push(this === teams)
+        const root = this.ctx.subagents.rootOf(agent)
+        seen.push([root, on])
+      },
+    }
+    const { ctx, calls } = fakeCtx({ ...ws, agentTeams: teams })
+    await createSessionIn(ctx, { ...base, team_mode: true })
+    await createSessionIn(ctx, { ...base, team_mode: true })
+    expect(selfRef).toEqual([true, true])
+    expect(seen).toEqual([[expect.anything(), true], [expect.anything(), true]])
+    expect(calls.order[calls.order.length - 1]).toBe('prompt')
+  })
 })
 
 // 受限档守卫必须落在「合并后的最终 permission」上：配置文件给的档位与工具参数走同一道闸。
