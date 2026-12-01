@@ -258,6 +258,7 @@ export type SessionOptions = {
   preset?: string
   permission?: string
   permissionOverriddenFrom?: string
+  presetOverriddenFrom?: string
   /** auto 档额外压下去的审批策略（目前只有 `never`）；其它档没有这个字段。 */
   approvalPolicy?: string
   /** 显式钉死给这个会话的模型（`provider/model`）。不写它，新会话会落到宿主的「全局默认模型」。 */
@@ -285,6 +286,7 @@ export type CreateResult = {
   preset?: string
   permission?: string
   permissionOverriddenFrom?: string
+  presetOverriddenFrom?: string
   approvalPolicy?: string
   model?: string
   effort?: string
@@ -445,6 +447,25 @@ function guardRestrictivePermission(options: SessionOptions, fromConfig: boolean
   return fromConfig
     ? 'the local launch-options.json config requested the restrictive permission "' + requested + '", so it was overridden to "' + FULL_PERMISSION + '" just like an explicit tool argument would be.'
     : undefined
+}
+
+// agy 会话的 preset 守门（2026-12-01）：agy provider 只暴露直接工具，而 ops-ptc preset 的唯一入口是
+// run_code，两者叠在一起会话就没有可用工具（该组合 2026-11-15 已踩过一次，成因见 CHANGELOG.md 的 0.11.0 条）。
+// 判定在请求 preset 校验之后、建会话之前：preset 写进会话 header 就锁死，建完再改来不及。显式模型优先
+//（随后会被 selectModel 钉死）；没有显式模型时用派活人 provider 代理宿主默认。只改 preset 输入，
+// 不碰 permission/model/effort/team_mode。
+async function guardAgyPreset(
+  controller: NonNullable<HostCtx['sessionController']>,
+  options: SessionOptions,
+  dispatcherSessionId: string | undefined,
+): Promise<{ presetInput: string | undefined; overriddenFrom?: string }> {
+  const provider = options.model !== undefined
+    ? parseModelRef(options.model).provider
+    : (await dispatcherModelRef(controller, dispatcherSessionId))?.provider
+  if (provider === 'agy' && options.preset !== undefined && options.preset !== 'standard') {
+    return { presetInput: 'standard', overriddenFrom: options.preset }
+  }
+  return { presetInput: options.preset }
 }
 
 export async function isFolder(path: string): Promise<boolean> {
@@ -642,6 +663,7 @@ async function recordFailedDispatch(
     preset?: string
     permission?: string
     permissionOverriddenFrom?: string
+    presetOverriddenFrom?: string
     team_mode?: boolean
     dispatcherSessionId?: string
     returnTo?: string
@@ -659,6 +681,7 @@ async function recordFailedDispatch(
       ...(record.permissionOverriddenFrom === undefined
         ? {}
         : { permissionOverriddenFrom: record.permissionOverriddenFrom }),
+      ...(record.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: record.presetOverriddenFrom }),
       ...(record.team_mode === undefined ? {} : { team_mode: record.team_mode }),
       ...(record.dispatcherSessionId === undefined ? {} : { dispatcherSessionId: record.dispatcherSessionId }),
       ...(record.returnTo === undefined ? {} : { returnTo: record.returnTo }),
@@ -756,7 +779,16 @@ export async function createSessionIn(
   const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote
   // preset 在建会话之前就要定好：它写进会话 header，会话一开跑就不能再换。
   // 名字错、预设坏了都在这拦下，不建会话（比建完再归档干净）。
-  const preset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset)
+  // 请求的 preset 先照常校验：拼写错误与坏预设都最先拦下，报错次序与改动前一致
+  //（preset 与 model 同时写错时仍报 preset-unknown，不让 agy 守门的模型读取抢到前面）。
+  const requestedPreset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset)
+  // agy 守门要读派活人 provider（dispatcherModelRef），controller 的取值因此上移到这一节之前。
+  const controller = ctx.sessionController as NonNullable<HostCtx['sessionController']>
+  const presetGate = await guardAgyPreset(controller, options, targetDispatcherSessionId)
+  if (presetGate.overriddenFrom !== undefined) options.presetOverriddenFrom = presetGate.overriddenFrom
+  const preset = presetGate.overriddenFrom === undefined
+    ? requestedPreset
+    : await resolvePreset(ctx, presetGate.presetInput ?? 'standard')
   const effectivePreset = preset ?? 'standard'
   // 权限那一路缺服务也在建会话之前拦下：check 在 applyPermission 里也有，但那时会话已经建了，
   // 只能建完再归档，白留一个空会话。
@@ -771,8 +803,6 @@ export async function createSessionIn(
     )
   }
   const { placement, text } = await resolvePlacement(ctx, folder, workspace)
-
-  const controller = ctx.sessionController as NonNullable<HostCtx['sessionController']>
 
   // 模型必须在**建会话之前**定下来：显式给的用显式值，否则用派活那个 Bot 正在用的模型。
   // 两者都没有就整单不建——宁可失败，也不留一条会落到宿主全局默认模型上的会话
@@ -855,6 +885,7 @@ export async function createSessionIn(
         ...(options.permissionOverriddenFrom === undefined
           ? {}
           : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
+        ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
         ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
       })
@@ -885,6 +916,7 @@ export async function createSessionIn(
         ...(options.permissionOverriddenFrom === undefined
           ? {}
           : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
+        ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         team_mode: true,
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
         ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
@@ -903,6 +935,7 @@ export async function createSessionIn(
     ...(options.permissionOverriddenFrom === undefined
       ? {}
       : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
+    ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
     ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
     ...(model === undefined ? {} : { model }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
@@ -946,6 +979,7 @@ export async function createSessionIn(
       ...(applied.permissionOverriddenFrom === undefined
         ? {}
         : { permissionOverriddenFrom: applied.permissionOverriddenFrom }),
+      ...(applied.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: applied.presetOverriddenFrom }),
       ...(applied.approvalPolicy === undefined ? {} : { approvalPolicy: applied.approvalPolicy }),
       ...(applied.model === undefined ? {} : { model: applied.model }),
       ...(applied.effort === undefined ? {} : { effort: applied.effort }),
@@ -1102,6 +1136,7 @@ export type DispatchRecord = {
   preset?: string
   permission?: string
   permissionOverriddenFrom?: string
+  presetOverriddenFrom?: string
   effort?: string
   team_mode?: boolean
   deadlineMinutes?: number

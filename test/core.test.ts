@@ -524,6 +524,90 @@ describe('会话选项：agent preset 与权限模式', () => {
     expect(result.preset).toBe('ptc')
   })
 
+  // agy 只暴露直接工具，而 ops-ptc 的唯一入口是 run_code，两者叠在一起会话就没有可用工具
+  //（2026-11-15 已在 agy 派单上踩过一次）。所以 agy provider 的会话最终 preset 强制 standard。
+  test('agy 会话（显式 agy 模型）要 ptc → 最终 agentPreset 强制 standard，原值记在回执上', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    const result = await createSessionIn(ctx, { ...base, preset: 'ptc', model: 'agy/claude-sonnet-4' })
+    expect(calls.create[0].agentPreset).toBe('standard')
+    expect(result.preset).toBe('standard')
+    expect(result.presetOverriddenFrom).toBe('ptc')
+    // 覆盖不能把拼写错误吞成 standard：请求值先照常过 resolvePreset。
+    const error = (await createSessionIn(ctx, { ...base, preset: 'nope', model: 'agy/claude-sonnet-4' }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('preset-unknown')
+    expect(calls.create).toHaveLength(1)
+    // preset 与 model 同时写错：仍先报 preset-unknown（改动前就有的报错次序，守门不顶掉它），且不建会话。
+    const bothWrong = (await createSessionIn(ctx, { ...base, preset: 'nope', model: 'bad-format' }).catch(e => e)) as SessionCreateError
+    expect(bothWrong.code).toBe('preset-unknown')
+    expect(calls.create).toHaveLength(1)
+  })
+  // 错误优先级：agy 守门在建会话前读 provider，畸形 model ref 在此处就抛 model-invalid，
+  // 早于 resolvePlacement 的 folder-missing（:805）与 permission host-missing（:795-804）——
+  // 故意的 fail-closed 时序（改动前模型解析仅在 :810），用例钉住。
+  test('畸形 model + 坏 folder → 先报 model-invalid（守门的模型解析在建会话前）', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    const error = (await createSessionIn(ctx, { title: 't', prompt: 'p', model: 'bad-format', folder: 'C:\\definitely-not-here-9f3a' }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('model-invalid')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('agy 派活人 + 配置里的 preset → 同样强制 standard，来源记在回执上', async () => {
+    const dir = await tempFolder()
+    const path = join(dir, 'launch-options.json')
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission: 'danger-full-access',
+      preset: 'ops-ptc',
+      team_mode: false,
+      deadlineMinutes: '',
+    }), 'utf8')
+    try {
+      const { ctx, calls } = fakeCtx({
+        ...ws,
+        presets: [{ id: 'standard' }, { id: 'ops-ptc' }],
+        dispatcherHeader: { provider: 'agy', model: 'claude-sonnet-4' },
+      })
+      const result = await createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.create[0].agentPreset).toBe('standard')
+      expect(result.preset).toBe('standard')
+      expect(result.presetOverriddenFrom).toBe('ops-ptc')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('非 agy 派活人 + 显式 preset → 原样透传，不记覆盖来源', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    const result = await createSessionIn(ctx, { ...base, preset: 'ptc' })
+    expect(calls.create[0].agentPreset).toBe('ptc')
+    expect(result.preset).toBe('ptc')
+    expect(result.presetOverriddenFrom).toBeUndefined()
+  })
+  // 失败台账路径也落 presetOverriddenFrom：agy 覆盖生效后走失败分支（team_mode 缺宿主服务），
+  // 覆盖来源不能只在成功路径可见。
+  test('agy 覆盖 + team_mode 失败 → 失败台账记录带 presetOverriddenFrom', async () => {
+    const dir = await tempFolder()
+    const ledger = join(dir, 'agy-fail.jsonl')
+    const { ctx, calls } = fakeCtx(ws)
+    const error = (await createSessionIn(ctx, { ...base, preset: 'ptc', model: 'agy/claude-sonnet-4', team_mode: true }, { ledger }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('host-missing')
+    expect(calls.archive).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(0)
+    const lines = (await readFile(ledger, 'utf8')).trim().split('\n')
+    expect(lines.length).toBe(1)
+    expect(JSON.parse(lines[0])).toMatchObject({
+      sessionId: 'sess-1',
+      failed: expect.stringContaining('agentTeams'),
+      preset: 'standard',
+      presetOverriddenFrom: 'ptc',
+      team_mode: true,
+    })
+    await rm(dir, { recursive: true, force: true })
+  })
+
   test('预设名不存在 → preset-unknown 并列出可用值，且根本不建会话', async () => {
     const { ctx, calls } = fakeCtx(ws)
     const error = (await createSessionIn(ctx, { ...base, preset: 'nope' }).catch(e => e)) as SessionCreateError
