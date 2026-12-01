@@ -2,6 +2,14 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.12.1 · 2026-11-28
+
+**文案更正：`preset` 参数说明写错预设名，`creator` 应为 `cordis`**
+
+- **成因**：宿主内置 preset 清单是 `standard`／`minimal`／`ptc`／`cordis`（`dsh-web-app/presets/` 四个 patch 文件，2026-11-28 解包 app.asar 核实），另有 dsh-ops 插件注入的 `ops-ptc`；不存在名为 `creator` 的 preset。`src/index.ts` 的工具说明与 `README.md:47` 把第四个写成 `creator`，属笔误。
+- **改动**：`src/index.ts:176` 与 `README.md:47` 的 `creator` 改为 `cordis`；`test/core.test.ts:172` 的 mock 清单为假数据、未动。`index.js` 由 `bun run build` 重建。实测：`bun test` 263 pass / 0 fail（bun 1.3.13）。
+- **运行时入口**：同批次重建 `index.js`，把 agy 会话 preset 守门编进运行时产物（守门来自 commit 856ed58，此前只落在 `src/core.ts`、`index.js` 未重建，真实派单上不生效；重建后见 `index.js:519`／`index.js:733`）。
+
 ## 0.12.0 · 2026-11-21
 
 **终态回执落盘必达：receipt outbox 记账 + 重启补投；回执标记收窄为两种**

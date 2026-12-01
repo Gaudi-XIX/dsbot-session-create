@@ -44,7 +44,7 @@ list_dispatched_sessions(limit?, all?)
 | `prompt` | 是 | 投进新会话的那段话（排队投放，`mode: 'queue'`） |
 | `workspace` | 二选一 | 工作区 id，或它的完整文件夹路径 |
 | `folder` | 二选一 | 任意一个存在的文件夹的完整路径 |
-| `preset` | 否 | agent 预设（`standard` / `minimal` / `ptc` / `creator`），不传时兜底 `standard`（除非 `launch-options.json` 的 `preset` 非空，`src/core.ts:745`）；建会话时写进 header，开跑后不能换；名字错就整单不建 |
+| `preset` | 否 | agent 预设（`standard` / `minimal` / `ptc` / `cordis`），不传时兜底 `standard`（除非 `launch-options.json` 的 `preset` 非空，`src/core.ts:745`）；建会话时写进 header，开跑后不能换；名字错就整单不建 |
 | `permission` | 否 | 权限档，见下面「权限档」（除非 `launch-options.json` 的 `permission` 非空） |
 | `model` | 否 | 写成 `provider/model`；不写就跟随宿主全局默认（不调 `selectModel`，也不会把默认钉成付费模型）（除非 `launch-options.json` 的 `model` 非空） |
 | `effort` | 否 | 推理档位；只在 `model` 也显式给出时随 `selectModel` 一起透传（`reasoningEffort`），不传则沿用派活会话自己的档位；不钉模型时此参数不起作用（除非 `launch-options.json` 的 `effort` 非空） |
