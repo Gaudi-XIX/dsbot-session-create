@@ -2,9 +2,9 @@
 import { describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
+import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, trimLedger, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
 import { LAUNCH_OPTIONS_ENV } from '../src/config'
-import { enqueueDeadline, readOutbox } from '../src/outbox'
+import { RECEIPT_OUTBOX_DISABLE_ENV, RECEIPT_OUTBOX_ENV, RECEIPT_OUTBOX_FILE, enqueueDeadline, readOutbox } from '../src/outbox'
 
 type Calls = {
   create: Record<string, unknown>[]
@@ -1261,6 +1261,141 @@ describe('deadline watch：落账后按建议时长写入 outbox，供重启 rec
     } finally {
       if (previousOutbox === undefined) delete process.env.DSH_SESSION_CREATE_OUTBOX
       else process.env.DSH_SESSION_CREATE_OUTBOX = previousOutbox
+    }
+  })
+})
+
+describe('修剪记废：台账修剪丢掉的欠回执行补写 abandoned/record-gone 终态账', () => {
+  const base = 1_700_000_000_000
+
+  /** 用例自建台账与 outbox 路径（不复用 TEST_LEDGER，不触碰 :202-217 的兄弟卡写域）。 */
+  async function ledgerIn(dir: string, records: DispatchRecord[]): Promise<string> {
+    const ledger = join(dir, 'dispatched-sessions.jsonl')
+    await writeFile(ledger, records.map(record => JSON.stringify(record)).join('\n') + '\n', 'utf8')
+    return ledger
+  }
+
+  function rec(sessionId: string, dispatchedAt: number, extra: Partial<DispatchRecord> = {}): DispatchRecord {
+    return { sessionId, title: '活-' + sessionId, placement: 'folder F:/x', dispatchedAt, promptHead: '把这件事做完', ...extra } as DispatchRecord
+  }
+
+  test('修剪记废：超限丢弃的欠回执行在 outbox 恰补一条 abandoned/record-gone，receiptId=sessionId@dispatchedAt', async () => {
+    const dir = await tempFolder()
+    try {
+      delete process.env[RECEIPT_OUTBOX_ENV]
+      const ledger = await ledgerIn(dir, [
+        rec('s-old', base, { dispatcherSessionId: DISPATCHER_ID }),
+        rec('s-mid', base + 60_000),
+        rec('s-new', base + 120_000),
+      ])
+      const outcome = await trimLedger(ledger, { maxSessions: 2, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      const entries = await readOutbox(join(dir, RECEIPT_OUTBOX_FILE))
+      expect(entries).toHaveLength(1)
+      expect(entries[0].receiptId).toBe(`s-old@${base}`)
+      expect(entries[0].sessionId).toBe('s-old')
+      expect(entries[0].status).toBe('abandoned')
+      expect(entries[0].abandonedReason).toBe('record-gone')
+      expect(entries[0].headSeq).toBe(base)
+      expect(entries[0].endTime).toBe(base)
+      expect(entries[0].dispatcherSessionId).toBe(DISPATCHER_ID)
+      expect(entries[0].mark).toBe('')
+      expect(entries[0].attempts).toBe(0)
+      expect(typeof entries[0].createdAt).toBe('number')
+      expect(entries[0].createdAt).toBe(entries[0].closedAt)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('修剪记废：已回执 / 无派活方 / 自派自的被丢行不补账', async () => {
+    const dir = await tempFolder()
+    try {
+      delete process.env[RECEIPT_OUTBOX_ENV]
+      const ledger = await ledgerIn(dir, [
+        rec('s-notified', base, { dispatcherSessionId: DISPATCHER_ID, notifiedAt: base + 30_000 }),
+        rec('s-nodispatcher', base + 60_000),
+        rec('s-self', base + 120_000, { dispatcherSessionId: 's-self' }),
+        rec('s-new', base + 180_000),
+      ])
+      const outcome = await trimLedger(ledger, { maxSessions: 1, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      expect((await readLedger(ledger)).map(record => record.sessionId)).toEqual(['s-new'])
+      expect(await readOutbox(join(dir, RECEIPT_OUTBOX_FILE))).toEqual([])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('修剪记废：同台账仍被保留且无 notifiedAt 的行不补账（补账只给被丢行）', async () => {
+    const dir = await tempFolder()
+    try {
+      delete process.env[RECEIPT_OUTBOX_ENV]
+      const ledger = await ledgerIn(dir, [
+        rec('s-dropped', base, { dispatcherSessionId: DISPATCHER_ID }),
+        rec('s-kept', base + 60_000, { dispatcherSessionId: DISPATCHER_ID }),
+      ])
+      const outcome = await trimLedger(ledger, { maxSessions: 1, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      expect((await readLedger(ledger)).map(record => record.sessionId)).toEqual(['s-kept'])
+      const entries = await readOutbox(join(dir, RECEIPT_OUTBOX_FILE))
+      expect(entries.map(entry => entry.sessionId)).toEqual(['s-dropped'])
+      expect(entries.some(entry => entry.sessionId === 's-kept')).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('修剪记废：DSH_SESSION_CREATE_OUTBOX_DISABLE=1 时修剪照常但不写账', async () => {
+    const dir = await tempFolder()
+    const previous = process.env[RECEIPT_OUTBOX_DISABLE_ENV]
+    try {
+      const ledger = await ledgerIn(dir, [rec('s-old', base, { dispatcherSessionId: DISPATCHER_ID }), rec('s-new', base + 60_000)])
+      process.env[RECEIPT_OUTBOX_DISABLE_ENV] = '1'
+      const outcome = await trimLedger(ledger, { maxSessions: 1, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      expect((await readLedger(ledger)).map(record => record.sessionId)).toEqual(['s-new'])
+      expect(await readOutbox(join(dir, RECEIPT_OUTBOX_FILE))).toEqual([])
+    } finally {
+      if (previous === undefined) delete process.env[RECEIPT_OUTBOX_DISABLE_ENV]
+      else process.env[RECEIPT_OUTBOX_DISABLE_ENV] = previous
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('修剪记废：DSH_SESSION_CREATE_OUTBOX 覆盖路径时条目落覆盖路径', async () => {
+    const dir = await tempFolder()
+    const previous = process.env[RECEIPT_OUTBOX_ENV]
+    try {
+      const ledger = await ledgerIn(dir, [rec('s-old', base, { dispatcherSessionId: DISPATCHER_ID }), rec('s-new', base + 60_000)])
+      const elsewhere = join(dir, 'elsewhere-outbox.json')
+      process.env[RECEIPT_OUTBOX_ENV] = elsewhere
+      const outcome = await trimLedger(ledger, { maxSessions: 1, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      const entries = await readOutbox(elsewhere)
+      expect(entries).toHaveLength(1)
+      expect(entries[0].sessionId).toBe('s-old')
+      expect(await readOutbox(join(dir, RECEIPT_OUTBOX_FILE))).toEqual([])
+    } finally {
+      if (previous === undefined) delete process.env[RECEIPT_OUTBOX_ENV]
+      else process.env[RECEIPT_OUTBOX_ENV] = previous
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('修剪记废：同一台账第二次 trim 回 skipped 且条目数不变（幂等）', async () => {
+    const dir = await tempFolder()
+    try {
+      delete process.env[RECEIPT_OUTBOX_ENV]
+      const ledger = await ledgerIn(dir, [rec('s-old', base, { dispatcherSessionId: DISPATCHER_ID }), rec('s-new', base + 60_000)])
+      const options = { maxSessions: 1, minDeadlineSamples: 0 }
+      expect((await trimLedger(ledger, options)).outcome).toBe('trimmed')
+      const outbox = join(dir, RECEIPT_OUTBOX_FILE)
+      expect(await readOutbox(outbox)).toHaveLength(1)
+      expect((await trimLedger(ledger, options)).outcome).toBe('skipped')
+      expect(await readOutbox(outbox)).toHaveLength(1)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

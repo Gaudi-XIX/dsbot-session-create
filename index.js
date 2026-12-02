@@ -1053,9 +1053,10 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
     const to = Number(record.notifiedAt);
     return Number.isFinite(from) && Number.isFinite(to) && to > from;
   };
+  const outboxPath = defaultOutboxPath(process.env, homedir2(), ledgerPath);
   let protectedIds = new Set;
   try {
-    protectedIds = new Set((await readOutbox(defaultOutboxPath(process.env, homedir2(), ledgerPath))).map((entry) => entry.sessionId));
+    protectedIds = new Set((await readOutbox(outboxPath)).map((entry) => entry.sessionId));
   } catch {}
   if (records.length <= maxSessions) {
     return { outcome: "skipped", sessions: records.length };
@@ -1086,6 +1087,30 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
   const tmp = ledgerPath + "." + process.pid + ".tmp";
   await writeFile2(tmp, text, "utf8");
   await rename2(tmp, ledgerPath);
+  const owes = records.filter((record) => !keep.has(record.sessionId) && !Number.isFinite(record.notifiedAt) && (record.dispatcherSessionId ?? "") !== "" && record.dispatcherSessionId !== record.sessionId);
+  if (owes.length > 0 && (process.env[RECEIPT_OUTBOX_DISABLE_ENV] ?? "").trim() !== "1") {
+    const closedAt = Date.now();
+    const closed = owes.map((record) => ({
+      receiptId: receiptIdOf(record.sessionId, record.dispatchedAt),
+      sessionId: record.sessionId,
+      headSeq: record.dispatchedAt,
+      dispatcherSessionId: record.dispatcherSessionId,
+      ...record.returnTo === undefined ? {} : { returnTo: record.returnTo },
+      mark: "",
+      endTime: record.dispatchedAt,
+      status: "abandoned",
+      attempts: 0,
+      createdAt: closedAt,
+      closedAt,
+      abandonedReason: "record-gone"
+    }));
+    const settle = (entries, entry) => enqueueEntry(closeEntry(entries, entry.sessionId, { status: "abandoned", abandonedReason: "superseded", closedAt }, { keep: entry.receiptId }), entry);
+    try {
+      await mutateOutbox(outboxPath, (entries) => closed.reduce(settle, entries), closedAt);
+    } catch (error) {
+      console.warn(`[dsbot-session-create] ${closed.length} record-gone receipt(s) for trimmed ledger rows could not be written to the receipt outbox (${reasonOf(error)}).`);
+    }
+  }
   return { outcome: "trimmed", sessions: keptRecords.length };
 }
 async function markRead(ledgerPath, sessionId, seq, at = Date.now()) {

@@ -1256,10 +1256,11 @@ async function trimLedgerLocked(
     const to = Number(record.notifiedAt)
     return Number.isFinite(from) && Number.isFinite(to) && to > from
   }
+  const outboxPath = defaultOutboxPath(process.env, homedir(), ledgerPath)
   let protectedIds = new Set<string>()
   try {
     // 回执账落点与运行时同一套解析：DSH_SESSION_CREATE_OUTBOX 覆盖时也要找到真正的账，否则引用保护会静默失效。
-    protectedIds = new Set((await readOutbox(defaultOutboxPath(process.env, homedir(), ledgerPath))).map(entry => entry.sessionId))
+    protectedIds = new Set((await readOutbox(outboxPath)).map(entry => entry.sessionId))
   } catch {
     /* 回执账读不出来就不做引用保护：修剪是维护动作，不许连累派送。 */
   }
@@ -1289,6 +1290,36 @@ async function trimLedgerLocked(
   const tmp = ledgerPath + '.' + process.pid + '.tmp'
   await writeFile(tmp, text, 'utf8')
   await rename(tmp, ledgerPath)
+  // 修剪丢掉的欠回执行在台账里再没有这一单：运行期 deliver 恒 pending，只会空转到认输，补一条 record-gone 终态账。
+  // 台账重写已先行完成，补账失败只出一行声；幂等键（receiptId=sessionId@dispatchedAt）保证后续修剪可补。
+  const owes = records.filter(record =>
+    !keep.has(record.sessionId) && !Number.isFinite(record.notifiedAt) &&
+    (record.dispatcherSessionId ?? '') !== '' && record.dispatcherSessionId !== record.sessionId,
+  )
+  if (owes.length > 0 && ((process.env[RECEIPT_OUTBOX_DISABLE_ENV] ?? '').trim() !== '1')) {
+    const closedAt = Date.now()
+    const closed: ReceiptEntry[] = owes.map(record => ({
+      receiptId: receiptIdOf(record.sessionId, record.dispatchedAt),
+      sessionId: record.sessionId,
+      headSeq: record.dispatchedAt,
+      dispatcherSessionId: record.dispatcherSessionId,
+      ...(record.returnTo === undefined ? {} : { returnTo: record.returnTo }),
+      mark: '',
+      endTime: record.dispatchedAt,
+      status: 'abandoned',
+      attempts: 0,
+      createdAt: closedAt,
+      closedAt,
+      abandonedReason: 'record-gone',
+    }))
+    const settle = (entries: ReceiptEntry[], entry: ReceiptEntry): ReceiptEntry[] =>
+      enqueueEntry(closeEntry(entries, entry.sessionId, { status: 'abandoned', abandonedReason: 'superseded', closedAt }, { keep: entry.receiptId }), entry)
+    try {
+      await mutateOutbox(outboxPath, entries => closed.reduce(settle, entries), closedAt)
+    } catch (error) {
+      console.warn(`[dsbot-session-create] ${closed.length} record-gone receipt(s) for trimmed ledger rows could not be written to the receipt outbox (${reasonOf(error)}).`)
+    }
+  }
   return { outcome: 'trimmed', sessions: keptRecords.length }
 }
 
