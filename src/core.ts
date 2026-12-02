@@ -3,7 +3,7 @@
 //   ① 位置不成立 → 不建会话、显式报错（fail-closed），不继承 ds-bot 的「悄悄换到团队工作区」回落。
 //   ② 派送时把会话 ID 写进台账；事后用同一个 ID 读回该会话的转写（用户 2026-10-26 要求）。
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -22,6 +22,7 @@ import {
   readOutbox,
   receiptIdOf,
   retryDelayOf,
+  type ReceiptAbandonReason,
   type ReceiptEntry,
 } from './outbox'
 import { loadLaunchConfig, type LaunchConfig } from './config'
@@ -1154,10 +1155,37 @@ export function headOf(text: string, max: number): string {
   return text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1] ?? '') ? max - 1 : max)
 }
 
-/** 追加一条派送记录。文件不存在就建目录再建文件。 */
+const ledgerWriting = new Map<string, Promise<unknown>>()
+
+/**
+ * 台账写串行：同一份台账的「追加一行」与「整份重写」按调用顺序落盘。
+ * 不串行的话，trimLedger 读完到 rename 之间落进来的追加会被重写整份吃掉（丢派送行）。
+ */
+async function withLedgerLock<T>(ledgerPath: string, task: () => Promise<T>): Promise<T> {
+  const previous = ledgerWriting.get(ledgerPath) ?? Promise.resolve()
+  const next = previous.then(task)
+  // 链上只留「已结束」这一事实，不让一次失败把后续写全部带进拒绝态。
+  ledgerWriting.set(
+    ledgerPath,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  )
+  return next
+}
+
+/** 追加一条派送记录。文件不存在就建目录再建文件。追加后顺手做一次台账修剪（阈值内零成本；失败不连累派送）。 */
 export async function appendDispatch(ledgerPath: string, record: DispatchRecord): Promise<void> {
-  await mkdir(dirname(ledgerPath), { recursive: true })
-  await appendFile(ledgerPath, `${JSON.stringify(record)}\n`, 'utf8')
+  await withLedgerLock(ledgerPath, async () => {
+    await mkdir(dirname(ledgerPath), { recursive: true })
+    await appendFile(ledgerPath, `${JSON.stringify(record)}\n`, 'utf8')
+    try {
+      await trimLedgerLocked(ledgerPath)
+    } catch {
+      /* 修剪是维护动作：读不出来、写不进去都如实放过，派送主链路照常。 */
+    }
+  })
 }
 
 /**
@@ -1193,6 +1221,75 @@ export async function readLedger(ledgerPath: string): Promise<DispatchRecord[]> 
   // 但时间更权威：同一会话被重复派送时，先出现的旧记录不该压过后来那一单。
   records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0))
   return records
+}
+
+/** 台账修剪上限：去重后的会话数（2026-12-02 用户口径「超过 100 条默认直接修剪」）。 */
+export const LEDGER_MAX_SESSIONS = 100
+/** deadline 估算（suggestDeadlineSeconds）最少要 5 条有效样本；修剪永不许把样本剪穿这个下限。 */
+export const LEDGER_MIN_DEADLINE_SAMPLES = 5
+
+/**
+ * 台账修剪：去重后的会话数超过上限时，整份重写为「最新 100 个会话、每会话一条（最新记录）」，原子写（tmp+rename）。
+ * 三重保护：
+ *   ① 回执账（同目录 receipt-outbox.json）还引用着的会话不丢——每条回执都要能对应到台账派送行；
+ *   ② 修剪后 deadline 有效样本（dispatchedAt+notifiedAt）不足下限时，从更旧的会话里补收含样本者；
+ *   ③ 读不出回执账时按「无引用」处理（fail-open）：修剪或读失败都不许拖垮派送主链路。
+ */
+export async function trimLedger(
+  ledgerPath: string,
+  options: { maxSessions?: number; minDeadlineSamples?: number } = {},
+): Promise<{ outcome: 'trimmed' | 'skipped'; sessions: number }> {
+  return withLedgerLock(ledgerPath, () => trimLedgerLocked(ledgerPath, options))
+}
+
+/** 修剪主体：调用方必须已经持有该台账的写锁（appendDispatch 与公开的 trimLedger 都从这里进）。 */
+async function trimLedgerLocked(
+  ledgerPath: string,
+  options: { maxSessions?: number; minDeadlineSamples?: number } = {},
+): Promise<{ outcome: 'trimmed' | 'skipped'; sessions: number }> {
+  const maxSessions = options.maxSessions ?? LEDGER_MAX_SESSIONS
+  const minSamples = options.minDeadlineSamples ?? LEDGER_MIN_DEADLINE_SAMPLES
+  const records = await readLedger(ledgerPath)
+  if (records.length === 0) return { outcome: 'skipped', sessions: 0 }
+  const hasSample = (record: DispatchRecord): boolean => {
+    const from = Number(record.dispatchedAt)
+    const to = Number(record.notifiedAt)
+    return Number.isFinite(from) && Number.isFinite(to) && to > from
+  }
+  let protectedIds = new Set<string>()
+  try {
+    // 回执账落点与运行时同一套解析：DSH_SESSION_CREATE_OUTBOX 覆盖时也要找到真正的账，否则引用保护会静默失效。
+    protectedIds = new Set((await readOutbox(defaultOutboxPath(process.env, homedir(), ledgerPath))).map(entry => entry.sessionId))
+  } catch {
+    /* 回执账读不出来就不做引用保护：修剪是维护动作，不许连累派送。 */
+  }
+  // 无需修剪（会话数没超上限）就不动文件：追加式写入的零成本常态。
+  // 只按会话数判：样本不足不构成重写理由 —— 未超限时重写会把追加式日志压扁，破坏 append-only。
+  if (records.length <= maxSessions) {
+    return { outcome: 'skipped', sessions: records.length }
+  }
+  // readLedger 升序（最旧在前），反转即从新到旧。
+  const ordered = [...records].reverse()
+  const keep = new Set<string>()
+  for (const record of ordered) {
+    if (keep.size >= maxSessions) break
+    keep.add(record.sessionId)
+  }
+  for (const record of ordered) {
+    if (protectedIds.has(record.sessionId)) keep.add(record.sessionId)
+  }
+  const sampleCount = (): number => records.filter(record => keep.has(record.sessionId) && hasSample(record)).length
+  for (const record of ordered) {
+    if (sampleCount() >= minSamples) break
+    if (hasSample(record)) keep.add(record.sessionId)
+  }
+  const keptRecords = records.filter(record => keep.has(record.sessionId))
+  const text = keptRecords.map(record => JSON.stringify(record)).join('\n') + '\n'
+  await mkdir(dirname(ledgerPath), { recursive: true })
+  const tmp = ledgerPath + '.' + process.pid + '.tmp'
+  await writeFile(tmp, text, 'utf8')
+  await rename(tmp, ledgerPath)
+  return { outcome: 'trimmed', sessions: keptRecords.length }
 }
 
 /**
@@ -1893,7 +1990,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /** 收口账上这一单（还欠着的那些）。盘上失败只出声。 */
   async function closeOutbox(
     sessionId: string,
-    patch: { status: 'delivered' | 'abandoned'; closedAt: number; deliveredAt?: number; abandonedReason?: 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone' },
+    patch: { status: 'delivered' | 'abandoned'; closedAt: number; deliveredAt?: number; abandonedReason?: ReceiptAbandonReason },
     options: { only?: string; keep?: string } = {},
   ): Promise<void> {
     try {
@@ -2133,7 +2230,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /** 收 deadline watch（只收 deadlineId 那条）。盘上失败只出声。 */
   async function closeWatch(
     sessionId: string,
-    patch: { status: 'delivered' | 'abandoned'; closedAt: number; abandonedReason?: 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone' } = { status: 'delivered', closedAt: now() },
+    patch: { status: 'delivered' | 'abandoned'; closedAt: number; abandonedReason?: ReceiptAbandonReason } = { status: 'delivered', closedAt: now() },
   ): Promise<void> {
     try {
       await mutateOutbox(outboxPath, entries => closeDeadline(entries, sessionId, patch), now())
@@ -2289,11 +2386,53 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     return 'escalated'
   }
 
+  /** 记废：当场写入一条 abandoned 收口账（不进静默窗口、不投递），同时把这一单还挂着的旧账顶掉。 */
+  async function writeClosedReceipt(
+    sessionId: string,
+    dispatcher: string,
+    returnTo: string | undefined,
+    headSeq: number,
+    endTime: number,
+    abandonedReason: ReceiptAbandonReason,
+    turn: number | undefined,
+    reason: string | undefined,
+  ): Promise<void> {
+    const entry: ReceiptEntry = {
+      receiptId: receiptIdOf(sessionId, headSeq),
+      sessionId,
+      headSeq,
+      dispatcherSessionId: dispatcher,
+      ...(returnTo === undefined ? {} : { returnTo }),
+      mark: '',
+      ...(turn === undefined ? {} : { turn }),
+      ...(reason === undefined ? {} : { reason }),
+      endTime,
+      status: 'abandoned',
+      attempts: 0,
+      createdAt: endTime,
+      closedAt: endTime,
+      abandonedReason,
+    }
+    try {
+      await mutateOutbox(
+        outboxPath,
+        entries => {
+          // 记废是这一单的最新结论：之前还没投出去的 pending 账被它顶掉。
+          const kept = closeEntry(entries, sessionId, { status: 'abandoned', abandonedReason: 'superseded', closedAt: endTime }, { keep: entry.receiptId })
+          return enqueueEntry(kept, entry)
+        },
+        now(),
+      )
+    } catch (error) {
+      log(`the closed receipt for ${sessionId} could not be written to the receipt outbox (${reasonOf(error)}).`)
+    }
+  }
+
   /**
-   * 收工那一刻把「欠派活方一条回执」写进盘上账 —— 记账放在 turn/end，不放进 deliver：
+   * 收工那一刻把这一单的结论写进盘上账 —— 记账放在 turn/end，不放进 deliver：
    * 静默窗口还没到就重启、或当场被掐断，账上这条债仍然在，下次启动 `reconcile()` 会补投。
-   * 门与 deliver 同源（台账白名单、有派活方、不是自己派给自己、末条正文末尾有终态标记）；
-   * 读不到正文、末尾没有标记就不记账 —— 账上只放「确实欠着、只差送」的那一条。
+   * 门与 deliver 同源（台账白名单、有派活方、不是自己派给自己）；能配对的每一单收口都留记录：
+   * 有终态标记 ⇒ pending（等投），completed 无标记 / 非正常收尾 / 读不到正文 ⇒ 当场记废。
    */
   async function capture(sessionId: string, turn: number | undefined, reason: string | undefined, endTime: number): Promise<void> {
     if (outboxOff) return
@@ -2301,17 +2440,31 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     if (record === undefined) return
     const dispatcher = record.dispatcherSessionId
     if (dispatcher === undefined || dispatcher === '' || dispatcher === sessionId) return
+    // 配对口径（2026-12-02「有出必有回，有借必有贷」）：能配对到台账行、有派活方的每一单收口，
+    // 都要有一条明确记录——有终态标记 ⇒ pending（等投），无标记或非正常收尾 ⇒ 当场记废。
+    if (reason !== COMPLETED_REASON) {
+      // 非正常收尾（aborted / interrupted / error / blocked / max-tokens）：不读正文，不需要静默窗口，
+      // 立刻记废。headSeq 放收口时刻（没有终态消息可指），与 receiptId 保持唯一。
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, 'not-completed', turn, reason)
+      return
+    }
     const controller = deps.controllerOf?.()
-    if (typeof controller?.resolveAgent !== 'function' || typeof controller.page !== 'function') return
+    if (typeof controller?.resolveAgent !== 'function' || typeof controller.page !== 'function') {
+      log(`${sessionId} finished, but this host cannot read a session's reply; the receipt is written as abandoned (unreadable).`)
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, 'unreadable', turn, reason)
+      return
+    }
     const resolved = await resolveQuietly(controller, sessionId)
     const reply = await lastAssistantReply(controller, sessionId, resolved?.agent?.session?.seq)
     if ('error' in reply) {
-      log(`${sessionId} finished, but ${reply.error}; nothing was written to the receipt outbox.`)
+      log(`${sessionId} finished, but ${reply.error}; the receipt is written as abandoned (unreadable).`)
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, 'unreadable', turn, reason)
       return
     }
     const mark = terminalMarkOf(reply.text)
     if (mark === undefined) {
-      log(`${sessionId} finished, but its last message has no terminal mark; nothing was written to the receipt outbox (expected one of ${TERMINAL_MARKS.join(' / ')}).`)
+      log(`${sessionId} finished, but its last message has no terminal mark; the receipt is written as abandoned (no-mark), expected one of ${TERMINAL_MARKS.join(' / ')}.`)
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, reply.seq, endTime, 'no-mark', turn, reason)
       return
     }
     const entry: ReceiptEntry = {
@@ -2468,7 +2621,15 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     // 也是 aborted（turns.js:602/615/632）；重启掐断是 interrupted；模型/工具出错是 error；
     // 另有 blocked 与 max-tokens。认不出的取值同 undefined 一样按「不是正常收尾」处理。
     if (reason !== COMPLETED_REASON) {
-      log(`${sessionId} ended turn ${turn === undefined ? '?' : turn} with reason ${shortOf(reason)}, which is not a normal finish, so no receipt is scheduled.`)
+      // 记废（2026-12-02 配对口径「有出必有回，有借必有贷」）：非正常收尾也是一次明确的收口，
+      // 立刻入账（abandoned / not-completed），不走静默窗口、不安排投递。
+      const previous = pending.get(sessionId)
+      if (previous !== undefined) clearTimer(previous.handle)
+      pending.delete(sessionId)
+      notified.delete(sessionId)
+      log(`${sessionId} ended turn ${turn === undefined ? '?' : turn} with reason ${shortOf(reason)}, which is not a normal finish; the receipt is recorded as abandoned (not-completed).`)
+      const endTime = now()
+      void capture(sessionId, turn, reason, endTime)
       return
     }
     const previous = pending.get(sessionId)

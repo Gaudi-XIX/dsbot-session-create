@@ -6,10 +6,15 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  LEDGER_MAX_SESSIONS,
+  LEDGER_MIN_DEADLINE_SAMPLES,
   MESSAGES_MAX,
   appendDispatch,
   clamp,
   createSessionIn,
+  deadlineSamples,
+  suggestDeadlineSeconds,
+  trimLedger,
   defaultLedgerPath,
   listDispatchedIn,
   markRead,
@@ -20,8 +25,10 @@ import {
   resolveServices,
   SessionCreateError,
   stamp,
+  type DispatchRecord,
   type HostCtx,
 } from '../src/core'
+import { RECEIPT_OUTBOX_ENV, RECEIPT_OUTBOX_FILE, writeOutbox, type ReceiptEntry } from '../src/outbox'
 import { realShapedEvents } from './fixtures/events'
 
 const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
@@ -572,5 +579,158 @@ describe('stamp', () => {
     // 跨日界：2026-10-26 23:30Z = 10-27 07:30 东八
     expect(stamp(Date.UTC(2026, 9, 26, 23, 30, 0))).toBe('2026-10-27 07:30:00')
     expect(stamp(0)).toBe('?')
+  })
+})
+describe('trimLedger：台账修剪（2026-12-02 数据膨胀口径）', () => {
+  const base = 1_700_000_000_000
+
+  function lineOf(sessionId: string, dispatchedAt: number, notifiedAt?: number): string {
+    return JSON.stringify({
+      sessionId,
+      title: '活-' + sessionId,
+      placement: 'folder F:/x',
+      dispatchedAt,
+      promptHead: '把这件事做完',
+      ...(notifiedAt === undefined ? {} : { notifiedAt }),
+    })
+  }
+
+  async function ledgerOf(dir: string, lines: string[]): Promise<string> {
+    const ledger = join(dir, 'dispatched-sessions.jsonl')
+    await writeFile(ledger, lines.join('\n') + '\n', 'utf8')
+    return ledger
+  }
+
+  test('会话数没超上限就一律不动文件：追加式日志保持原样（append-only）', async () => {
+    const dir = await tempDir()
+    try {
+      const ledger = await ledgerOf(dir, [lineOf('s1', base), lineOf('s2', base + 1), lineOf('s3', base + 2)])
+      const before = await readFile(ledger, 'utf8')
+      const outcome = await trimLedger(ledger, { minDeadlineSamples: 5 })
+      expect(outcome).toEqual({ outcome: 'skipped', sessions: 3 })
+      expect(await readFile(ledger, 'utf8')).toBe(before)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('超过上限即修剪：只留最新的 100 个会话，原子重写为每会话一条', async () => {
+    const dir = await tempDir()
+    try {
+      const lines = Array.from({ length: 120 }, (_, index) => lineOf('s' + index, base + index * 60_000))
+      const ledger = await ledgerOf(dir, lines)
+      const outcome = await trimLedger(ledger, { minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      const records = await readLedger(ledger)
+      expect(records).toHaveLength(LEDGER_MAX_SESSIONS)
+      expect(records[0].sessionId).toBe('s20')
+      expect(records[records.length - 1].sessionId).toBe('s119')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('回执账还引用着的会话不丢：每条回执都要能对应到台账派送行', async () => {
+    const dir = await tempDir()
+    try {
+      const lines = Array.from({ length: 5 }, (_, index) => lineOf('s' + index, base + index * 60_000))
+      const ledger = await ledgerOf(dir, lines)
+      const reference: ReceiptEntry = {
+        receiptId: 's0@1',
+        sessionId: 's0',
+        headSeq: 1,
+        mark: '',
+        endTime: 1,
+        status: 'delivered',
+        attempts: 0,
+        createdAt: 1,
+        closedAt: 1,
+      }
+      await writeOutbox(join(dir, RECEIPT_OUTBOX_FILE), [reference])
+      const outcome = await trimLedger(ledger, { maxSessions: 2, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      const kept = await readLedger(ledger)
+      expect(kept.map(record => record.sessionId)).toEqual(['s0', 's3', 's4'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('deadline 样本保护：修剪后有效样本不得少于下限', async () => {
+    const dir = await tempDir()
+    try {
+      const lines = [
+        ...Array.from({ length: 5 }, (_, index) => lineOf('s' + index, base + index * 60_000, base + index * 60_000 + 30_000)),
+        lineOf('s5', base + 300_000),
+        lineOf('s6', base + 360_000),
+      ]
+      const ledger = await ledgerOf(dir, lines)
+      const outcome = await trimLedger(ledger, { maxSessions: 2 })
+      expect(outcome.outcome).toBe('trimmed')
+      const kept = await readLedger(ledger)
+      const samples = deadlineSamples(kept)
+      expect(samples.length).toBeGreaterThanOrEqual(LEDGER_MIN_DEADLINE_SAMPLES)
+      expect(suggestDeadlineSeconds(kept)).toBeDefined()
+      for (const index of [0, 1, 2, 3, 4]) {
+        expect(kept.map(record => record.sessionId)).toContain('s' + index)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('并发派送与修剪串行：修剪不会吃掉同时追加的行（台账侧写锁）', async () => {
+    const dir = await tempDir()
+    try {
+      const lines = Array.from({ length: 120 }, (_, index) => lineOf('s' + index, base + index * 60_000))
+      const ledger = await ledgerOf(dir, lines)
+      await Promise.all(
+        Array.from({ length: 20 }, (_, index) =>
+          appendDispatch(ledger, {
+            sessionId: 'n' + index,
+            title: '并发-' + index,
+            placement: 'folder F:/x',
+            dispatchedAt: base + (120 + index) * 60_000,
+            promptHead: '并发追加',
+          } satisfies DispatchRecord),
+        ),
+      )
+      const text = await readFile(ledger, 'utf8')
+      const sessionIds = new Set(text.trim().split('\n').map(line => (JSON.parse(line) as DispatchRecord).sessionId))
+      expect(sessionIds.size).toBe(LEDGER_MAX_SESSIONS)
+      for (let index = 0; index < 20; index += 1) expect(sessionIds.has('n' + index)).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('回执账被 DSH_SESSION_CREATE_OUTBOX 搬到别处：引用保护照样生效', async () => {
+    const dir = await tempDir()
+    const previous = process.env[RECEIPT_OUTBOX_ENV]
+    try {
+      const lines = Array.from({ length: 5 }, (_, index) => lineOf('s' + index, base + index * 60_000))
+      const ledger = await ledgerOf(dir, lines)
+      const elsewhere = join(dir, 'elsewhere-outbox.json')
+      const reference: ReceiptEntry = {
+        receiptId: 's0@1',
+        sessionId: 's0',
+        headSeq: 1,
+        mark: '',
+        endTime: 1,
+        status: 'delivered',
+        attempts: 0,
+        createdAt: 1,
+        closedAt: 1,
+      }
+      await writeOutbox(elsewhere, [reference])
+      process.env[RECEIPT_OUTBOX_ENV] = elsewhere
+      const outcome = await trimLedger(ledger, { maxSessions: 2, minDeadlineSamples: 0 })
+      expect(outcome.outcome).toBe('trimmed')
+      expect((await readLedger(ledger)).map(record => record.sessionId)).toEqual(['s0', 's3', 's4'])
+    } finally {
+      if (previous === undefined) delete process.env[RECEIPT_OUTBOX_ENV]
+      else process.env[RECEIPT_OUTBOX_ENV] = previous
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -820,13 +820,40 @@ describe('完成回执：落盘与重启补投（receipt outbox）', () => {
     expect(typeof after[0].deliveredAt).toBe('number')
   })
 
-  test('末条没有终态标记 → 不记账（账上只放「确实欠着、只差送」的那一条）', async () => {
+  test('末条没有终态标记 → 当场记废（abandoned / no-mark）：有出必有回，不留无回执的派送', async () => {
     const h = harness('outbox-no-mark', { lastText: '改完了，结论是 A。' })
     await seed(h.ledgerPath)
     await endTurn(h.notifier, 1)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    expect(await readOutbox(h.outboxPath)).toHaveLength(0)
-    expect(h.logs.some(line => line.includes('nothing was written to the receipt outbox'))).toBe(true)
+    await waitFor(async () => (await readOutbox(h.outboxPath)).length === 1, 'the no-mark receipt to be recorded')
+    const recorded = await readOutbox(h.outboxPath)
+    expect(recorded[0].status).toBe('abandoned')
+    expect(recorded[0].abandonedReason).toBe('no-mark')
+    expect(recorded[0].mark).toBe('')
+    expect(h.logs.some(line => line.includes('no terminal mark'))).toBe(true)
+  })
+
+  test('非正常收尾 → 当场记废（abandoned / not-completed）：每单派送都有回执记录', async () => {
+    const h = harness('outbox-not-completed', { lastText: '改完了，结论是 A。' })
+    await seed(h.ledgerPath)
+    await endTurn(h.notifier, 1, 'aborted')
+    await waitFor(async () => (await readOutbox(h.outboxPath)).length === 1, 'the not-completed receipt to be recorded')
+    const recorded = await readOutbox(h.outboxPath)
+    expect(recorded[0].status).toBe('abandoned')
+    expect(recorded[0].abandonedReason).toBe('not-completed')
+    expect(recorded[0].mark).toBe('')
+    expect(h.logs.some(line => line.includes('is not a normal finish'))).toBe(true)
+  })
+
+  test('宿主读不了正文（没有 page）→ 当场记废（abandoned / unreadable）：不留无回执的派送', async () => {
+    const h = harness('outbox-unreadable', { pageMissing: true })
+    await seed(h.ledgerPath)
+    await endTurn(h.notifier, 1)
+    await waitFor(async () => (await readOutbox(h.outboxPath)).length === 1, 'the unreadable receipt to be recorded')
+    const recorded = await readOutbox(h.outboxPath)
+    expect(recorded[0].status).toBe('abandoned')
+    expect(recorded[0].abandonedReason).toBe('unreadable')
+    expect(recorded[0].mark).toBe('')
+    expect(h.logs.some(line => line.includes('cannot read a session'))).toBe(true)
   })
 
   test('投递失败：账上留 pending，按退避排重试；重试再失败累加 attempts、退避升档；成功即销账', async () => {

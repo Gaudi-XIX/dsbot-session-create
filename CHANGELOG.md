@@ -2,6 +2,15 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.13.0 · 2026-12-02
+
+**回执账配对补全（记废）与两本账修剪：有出必有回，有借必有贷**
+
+- **成因**：两本账都在无界膨胀——派送台账是追加式 JSONL（读时按 sessionId 去重），每次 markRead / markNotified 都整条重记，规划时实测 2584 行 / 1005 会话（验收日 2026-12-02 复测已 2609 行 / 1020 会话）；回执账虽按 24h 收口保留，但没有总量上限。更硬的一处是配对缺口：`turn/end` 非正常收尾（aborted / error / interrupted / blocked / max-tokens）与「completed 但末条无终态标记」两种情形原先直接 early-return，不记任何回执账条目，派送行的回执对账无从查起。
+- **改动**：`src/outbox.ts` 新增 `RECEIPT_OUTBOX_MAX = 100`，`pruneEntries` 在既有 24h 保留之后按 closedAt 升序丢收口条目至 ≤100（pending 绝不丢）；`ReceiptAbandonReason` 扩 `'no-mark' | 'not-completed'`。`src/core.ts` 新增 `LEDGER_MAX_SESSIONS = 100` / `LEDGER_MIN_DEADLINE_SAMPLES = 5` 与 `trimLedger`（去重后会话数超 100 即原子重写为「最新 100 会话、每会话一条」；回执账仍引用的会话不丢；deadline 有效样本不足 5 条时补收更旧的含样本会话；读失败 fail-open），并在 `appendDispatch` 尾部触发（所有写入路径单点收口）。`capture` 去掉「无标记不入账」「非 completed 不入账」两条 early-return：非正常收尾记 `abandoned / not-completed`，completed 无标记记 `abandoned / no-mark`；自派自 / 无派活方 / 无台账记录仍维持 early-return。`test/outbox.test.ts` 补上限修剪与 pending 豁免、`test/read.test.ts` 补 trimLedger 六例、`test/notify.test.ts` 补 no-mark / not-completed / unreadable 记废。台账侧写入口另加每路径串行队列（`withLedgerLock`，与回执账 `mutateOutbox` 同法）：修剪是「读全量 → tmp+rename」，不串行的话读与改名之间落进来的追加会被整份重写吃掉；`trimLedger` 的回执账路径改走 `defaultOutboxPath`，尊重 `DSH_SESSION_CREATE_OUTBOX` 覆盖（原先写死同目录，自定义路径下引用保护会静默失效）；`capture` 在宿主给不出读正文的能力（缺 `page`／`page` 抛错）时记 `abandoned / unreadable`，`ReceiptAbandonReason` 再扩一位。`index.js` 由 `bun run build` 重建，不手改产物。
+- **已知残留**：无回执的历史派送行（回执账 0.12.0 才引入，更早的会话只有台账 `notifiedAt`、回执账里没有对应条目）随修剪静默消失，不补记废条目；「有出必有回」从本版本起对新的 turn/end 成立。
+- **实测读数**：`bun test` = 272 pass / 0 fail / 1075 expect() calls / 272 tests across 7 files [6.88s，退出码 0]；`bun run build`（bun 1.3.13）重建 `index.js` 116.29 KB（116,292 字节，sha256 `09d7443f67141a35b0a53a47b02cbe5f525730d434174f68224b177e61a84e79`）。连跑/并发负载下套件另有既有环境 flake（5s hook 超时、tmp rename EPERM），两侧树各 3 次连跑均间歇出红；本卡新增用例定向连跑 3/3 全绿。
+
 ## 0.12.1 · 2026-11-28
 
 **文案更正：`preset` 参数说明写错预设名，`creator` 应为 `cordis`**

@@ -26,10 +26,19 @@ export const RECEIPT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as
 export const RECEIPT_MAX_ATTEMPTS = 40
 /** 已收口的账（delivered / abandoned）留 24 小时：够人工查「昨晚那条到底投没投」，又不让文件无限长。 */
 export const RECEIPT_RETENTION_MS = 86_400_000
+/** 账的总量上限（2026-12-02 配对口径「超过 100 条默认直接修剪」）：pending 豁免，超过时按 closedAt 升序丢最旧的收口账。 */
+export const RECEIPT_OUTBOX_MAX = 100
 
 export type ReceiptStatus = 'pending' | 'delivered' | 'abandoned'
-/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts / 台账里已经没有这一单。 */
-export type ReceiptAbandonReason = 'superseded' | 'dispatcher-gone' | 'max-attempts' | 'record-gone'
+/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts / 台账里已经没有这一单 / 正常收尾却无终态标记（no-mark）/ 非正常收尾（not-completed，aborted・error 等）/ 宿主给不出读正文的能力、正文读不出来（unreadable）。 */
+export type ReceiptAbandonReason =
+  | 'superseded'
+  | 'dispatcher-gone'
+  | 'max-attempts'
+  | 'record-gone'
+  | 'no-mark'
+  | 'not-completed'
+  | 'unreadable'
 /** 同一份账里两类待办：完成回执，以及插件自管的 deadline 兜底提醒。 */
 export type OutboxKind = 'receipt' | 'deadline'
 export type DeadlineState = {
@@ -226,13 +235,20 @@ export function closeEntry(
   })
 }
 
-/** 只留还欠着的，加上 24 小时内收口的（更早的收口账没有查证价值）。 */
+/** 只留还欠着的，加上 24 小时内收口的（更早的收口账没有查证价值）；再按总量上限修剪：pending 绝不丢，超过上限（RECEIPT_OUTBOX_MAX）从最旧的收口账丢起。 */
 export function pruneEntries(entries: ReceiptEntry[], now: number): ReceiptEntry[] {
-  return entries.filter(entry => {
+  const kept = entries.filter(entry => {
     if (entry.status === 'pending') return true
     if (typeof entry.closedAt !== 'number') return true
     return now - entry.closedAt < RECEIPT_RETENTION_MS
   })
+  const excess = kept.length - RECEIPT_OUTBOX_MAX
+  if (excess <= 0) return kept
+  const droppable = kept
+    .filter(entry => entry.status !== 'pending' && typeof entry.closedAt === 'number')
+    .sort((a, b) => (a.closedAt as number) - (b.closedAt as number))
+  const drop = new Set(droppable.slice(0, excess).map(entry => entry.receiptId))
+  return drop.size === 0 ? kept : kept.filter(entry => !drop.has(entry.receiptId))
 }
 
 /** 第 `attempts` 次重试等多久。越界的降到最后一档（固定 10 分钟一跳）。 */

@@ -7,6 +7,7 @@ import {
   RECEIPT_BACKOFF_MS,
   RECEIPT_MAX_ATTEMPTS,
   RECEIPT_OUTBOX_FILE,
+  RECEIPT_OUTBOX_MAX,
   RECEIPT_RETENTION_MS,
   closeDeadline,
   closeEntry,
@@ -151,6 +152,22 @@ describe('回执落盘账：清理与退避', () => {
       entryOf({ receiptId: 'closed-stale', status: 'abandoned', closedAt: now - RECEIPT_RETENTION_MS - 1 }),
     ]
     expect(pruneEntries(entries, now).map(item => item.receiptId)).toEqual(['pending-old', 'closed-fresh'])
+  })
+
+  test('总量上限：收口账总量超过上限就从最旧的丢起，pending 一条都不丢', () => {
+    const now = 6_000_000_000
+    const entries = [
+      ...Array.from({ length: RECEIPT_OUTBOX_MAX + 10 }, (_, index) =>
+        entryOf({ receiptId: `closed-${index}`, sessionId: `sess-${index}`, status: 'delivered', closedAt: now - (110 - index) * 1_000 })),
+      entryOf({ receiptId: 'pending-1', sessionId: 'sess-p1' }),
+      entryOf({ receiptId: 'pending-2', sessionId: 'sess-p2' }),
+    ]
+    const kept = pruneEntries(entries, now)
+    expect(kept).toHaveLength(RECEIPT_OUTBOX_MAX)
+    expect(kept.filter(item => item.status === 'pending').map(item => item.receiptId)).toEqual(['pending-1', 'pending-2'])
+    const closedIds = kept.filter(item => item.status !== 'pending').map(item => item.receiptId)
+    expect(closedIds).not.toContain('closed-0')
+    expect(closedIds).toContain(`closed-${RECEIPT_OUTBOX_MAX + 9}`)
   })
 
   test('退避档：前 5 次按 30s/60s/120s/300s/600s，第 6 次起固定 600s；单条上限 40 次', () => {

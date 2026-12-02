@@ -3,13 +3,13 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 
 // src/autoresume.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdir as mkdir3, readFile as readFile3, rename as rename2, writeFile as writeFile2 } from "node:fs/promises";
+import { mkdir as mkdir3, readFile as readFile3, rename as rename3, writeFile as writeFile3 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
 import { dirname as dirname4, join as join4 } from "node:path";
 
 // src/core.ts
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir as mkdir2, readFile as readFile2, stat } from "node:fs/promises";
+import { appendFile, mkdir as mkdir2, readFile as readFile2, rename as rename2, stat, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname3, join as join3 } from "node:path";
 
@@ -22,6 +22,7 @@ var RECEIPT_OUTBOX_DISABLE_ENV = "DSH_SESSION_CREATE_OUTBOX_DISABLE";
 var RECEIPT_BACKOFF_MS = [30000, 60000, 120000, 300000, 600000];
 var RECEIPT_MAX_ATTEMPTS = 40;
 var RECEIPT_RETENTION_MS = 86400000;
+var RECEIPT_OUTBOX_MAX = 100;
 function kindOf(entry) {
   return entry.kind ?? "receipt";
 }
@@ -130,13 +131,19 @@ function closeEntry(entries, sessionId, patch, options = {}) {
   });
 }
 function pruneEntries(entries, now) {
-  return entries.filter((entry) => {
+  const kept = entries.filter((entry) => {
     if (entry.status === "pending")
       return true;
     if (typeof entry.closedAt !== "number")
       return true;
     return now - entry.closedAt < RECEIPT_RETENTION_MS;
   });
+  const excess = kept.length - RECEIPT_OUTBOX_MAX;
+  if (excess <= 0)
+    return kept;
+  const droppable = kept.filter((entry) => entry.status !== "pending" && typeof entry.closedAt === "number").sort((a, b) => a.closedAt - b.closedAt);
+  const drop = new Set(droppable.slice(0, excess).map((entry) => entry.receiptId));
+  return drop.size === 0 ? kept : kept.filter((entry) => !drop.has(entry.receiptId));
 }
 function retryDelayOf(attempts, backoff = RECEIPT_BACKOFF_MS) {
   const table = backoff.length === 0 ? RECEIPT_BACKOFF_MS : backoff;
@@ -987,10 +994,26 @@ function headOf(text, max) {
     return text;
   return text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1] ?? "") ? max - 1 : max);
 }
+var ledgerWriting = new Map;
+async function withLedgerLock(ledgerPath, task) {
+  const previous = ledgerWriting.get(ledgerPath) ?? Promise.resolve();
+  const next = previous.then(task);
+  ledgerWriting.set(ledgerPath, next.then(() => {
+    return;
+  }, () => {
+    return;
+  }));
+  return next;
+}
 async function appendDispatch(ledgerPath, record) {
-  await mkdir2(dirname3(ledgerPath), { recursive: true });
-  await appendFile(ledgerPath, `${JSON.stringify(record)}
+  await withLedgerLock(ledgerPath, async () => {
+    await mkdir2(dirname3(ledgerPath), { recursive: true });
+    await appendFile(ledgerPath, `${JSON.stringify(record)}
 `, "utf8");
+    try {
+      await trimLedgerLocked(ledgerPath);
+    } catch {}
+  });
 }
 async function readLedger(ledgerPath) {
   let text;
@@ -1016,6 +1039,54 @@ async function readLedger(ledgerPath) {
   const records = [...bySession.values()];
   records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0));
   return records;
+}
+var LEDGER_MAX_SESSIONS = 100;
+var LEDGER_MIN_DEADLINE_SAMPLES = 5;
+async function trimLedgerLocked(ledgerPath, options = {}) {
+  const maxSessions = options.maxSessions ?? LEDGER_MAX_SESSIONS;
+  const minSamples = options.minDeadlineSamples ?? LEDGER_MIN_DEADLINE_SAMPLES;
+  const records = await readLedger(ledgerPath);
+  if (records.length === 0)
+    return { outcome: "skipped", sessions: 0 };
+  const hasSample = (record) => {
+    const from = Number(record.dispatchedAt);
+    const to = Number(record.notifiedAt);
+    return Number.isFinite(from) && Number.isFinite(to) && to > from;
+  };
+  let protectedIds = new Set;
+  try {
+    protectedIds = new Set((await readOutbox(defaultOutboxPath(process.env, homedir2(), ledgerPath))).map((entry) => entry.sessionId));
+  } catch {}
+  if (records.length <= maxSessions) {
+    return { outcome: "skipped", sessions: records.length };
+  }
+  const ordered = [...records].reverse();
+  const keep = new Set;
+  for (const record of ordered) {
+    if (keep.size >= maxSessions)
+      break;
+    keep.add(record.sessionId);
+  }
+  for (const record of ordered) {
+    if (protectedIds.has(record.sessionId))
+      keep.add(record.sessionId);
+  }
+  const sampleCount = () => records.filter((record) => keep.has(record.sessionId) && hasSample(record)).length;
+  for (const record of ordered) {
+    if (sampleCount() >= minSamples)
+      break;
+    if (hasSample(record))
+      keep.add(record.sessionId);
+  }
+  const keptRecords = records.filter((record) => keep.has(record.sessionId));
+  const text = keptRecords.map((record) => JSON.stringify(record)).join(`
+`) + `
+`;
+  await mkdir2(dirname3(ledgerPath), { recursive: true });
+  const tmp = ledgerPath + "." + process.pid + ".tmp";
+  await writeFile2(tmp, text, "utf8");
+  await rename2(tmp, ledgerPath);
+  return { outcome: "trimmed", sessions: keptRecords.length };
 }
 async function markRead(ledgerPath, sessionId, seq, at = Date.now()) {
   const record = (await readLedger(ledgerPath)).find((item) => item.sessionId === sessionId);
@@ -1669,6 +1740,32 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     }
     return "escalated";
   }
+  async function writeClosedReceipt(sessionId, dispatcher, returnTo, headSeq, endTime, abandonedReason, turn, reason) {
+    const entry = {
+      receiptId: receiptIdOf(sessionId, headSeq),
+      sessionId,
+      headSeq,
+      dispatcherSessionId: dispatcher,
+      ...returnTo === undefined ? {} : { returnTo },
+      mark: "",
+      ...turn === undefined ? {} : { turn },
+      ...reason === undefined ? {} : { reason },
+      endTime,
+      status: "abandoned",
+      attempts: 0,
+      createdAt: endTime,
+      closedAt: endTime,
+      abandonedReason
+    };
+    try {
+      await mutateOutbox(outboxPath, (entries) => {
+        const kept = closeEntry(entries, sessionId, { status: "abandoned", abandonedReason: "superseded", closedAt: endTime }, { keep: entry.receiptId });
+        return enqueueEntry(kept, entry);
+      }, now());
+    } catch (error) {
+      log(`the closed receipt for ${sessionId} could not be written to the receipt outbox (${reasonOf(error)}).`);
+    }
+  }
   async function capture(sessionId, turn, reason, endTime) {
     if (outboxOff)
       return;
@@ -1678,18 +1775,27 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     const dispatcher = record.dispatcherSessionId;
     if (dispatcher === undefined || dispatcher === "" || dispatcher === sessionId)
       return;
-    const controller = deps.controllerOf?.();
-    if (typeof controller?.resolveAgent !== "function" || typeof controller.page !== "function")
+    if (reason !== COMPLETED_REASON) {
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, "not-completed", turn, reason);
       return;
+    }
+    const controller = deps.controllerOf?.();
+    if (typeof controller?.resolveAgent !== "function" || typeof controller.page !== "function") {
+      log(`${sessionId} finished, but this host cannot read a session's reply; the receipt is written as abandoned (unreadable).`);
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, "unreadable", turn, reason);
+      return;
+    }
     const resolved = await resolveQuietly(controller, sessionId);
     const reply = await lastAssistantReply(controller, sessionId, resolved?.agent?.session?.seq);
     if ("error" in reply) {
-      log(`${sessionId} finished, but ${reply.error}; nothing was written to the receipt outbox.`);
+      log(`${sessionId} finished, but ${reply.error}; the receipt is written as abandoned (unreadable).`);
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, endTime, endTime, "unreadable", turn, reason);
       return;
     }
     const mark = terminalMarkOf(reply.text);
     if (mark === undefined) {
-      log(`${sessionId} finished, but its last message has no terminal mark; nothing was written to the receipt outbox (expected one of ${TERMINAL_MARKS.join(" / ")}).`);
+      log(`${sessionId} finished, but its last message has no terminal mark; the receipt is written as abandoned (no-mark), expected one of ${TERMINAL_MARKS.join(" / ")}.`);
+      await writeClosedReceipt(sessionId, dispatcher, record.returnTo, reply.seq, endTime, "no-mark", turn, reason);
       return;
     }
     const entry = {
@@ -1812,7 +1918,14 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     const reason = typeof event?.data?.reason?.kind === "string" ? event.data.reason.kind : undefined;
     const turn = typeof event?.data?.turn === "number" ? event.data.turn : undefined;
     if (reason !== COMPLETED_REASON) {
-      log(`${sessionId} ended turn ${turn === undefined ? "?" : turn} with reason ${shortOf(reason)}, which is not a normal finish, so no receipt is scheduled.`);
+      const previous2 = pending.get(sessionId);
+      if (previous2 !== undefined)
+        clearTimer(previous2.handle);
+      pending.delete(sessionId);
+      notified.delete(sessionId);
+      log(`${sessionId} ended turn ${turn === undefined ? "?" : turn} with reason ${shortOf(reason)}, which is not a normal finish; the receipt is recorded as abandoned (not-completed).`);
+      const endTime2 = now();
+      capture(sessionId, turn, reason, endTime2);
       return;
     }
     const previous = pending.get(sessionId);
@@ -1883,8 +1996,8 @@ async function writeAtomicDefault(path, text) {
   const dir = dirname4(path);
   await mkdir3(dir, { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile2(tmp, text, "utf8");
-  await rename2(tmp, path);
+  await writeFile3(tmp, text, "utf8");
+  await rename3(tmp, path);
 }
 function isStrictlyNewer(candidate, acked) {
   const fresh = Date.parse(candidate);
