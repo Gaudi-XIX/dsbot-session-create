@@ -716,6 +716,8 @@ async function createSessionIn(ctx, args, opts = {}) {
     returnToBot = resolved.botName ?? args.return_to.trim();
     returnToSessionId = resolved.sessionId;
   }
+  const dispatcherBot = targetDispatcherSessionId === undefined ? undefined : await resolveBotOfSession(targetDispatcherSessionId, { botStatePath: opts.botStatePath, env: opts.env, home: opts.home });
+  const dispatcherBotId = dispatcherBot?.botId;
   const missing = preflight(ctx);
   if (missing.length > 0) {
     throw new SessionCreateError("host-missing", `this harness is missing ${missing.join(", ")}; no Session was made.`);
@@ -811,6 +813,7 @@ async function createSessionIn(ctx, args, opts = {}) {
         ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
         ...options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom },
         ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
+        ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
         ...returnToBot === undefined ? {} : { returnTo: returnToBot }
       });
       const note = ledgerNote === undefined ? ` It was recorded in the dispatch ledger (${ledgerPath}) so it can be found later.` : ` The dispatch ledger could not record it either (${ledgerNote}); keep this id by hand.`;
@@ -837,6 +840,7 @@ async function createSessionIn(ctx, args, opts = {}) {
         ...options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom },
         team_mode: true,
         ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
+        ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
         ...returnToBot === undefined ? {} : { returnTo: returnToBot }
       });
       const note = ledgerNote === undefined ? ` It was recorded in the dispatch ledger (${ledgerPath}) so it can be found later.` : ` The dispatch ledger could not record it either (${ledgerNote}); keep this id by hand.`;
@@ -886,6 +890,7 @@ async function createSessionIn(ctx, args, opts = {}) {
       ...applied.team_mode === undefined ? {} : { team_mode: applied.team_mode },
       ...applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes },
       ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
+      ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
       ...returnToBot === undefined ? {} : { returnTo: returnToBot }
     });
   } catch (error) {
@@ -911,6 +916,7 @@ async function createSessionIn(ctx, args, opts = {}) {
         await mutateOutbox(defaultOutboxPath(opts.env ?? process.env, opts.home ?? homedir2(), ledgerPath), (entries) => enqueueDeadline(entries, {
           sessionId,
           dispatcherSessionId: targetDispatcherSessionId,
+          ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
           ...returnToBot === undefined ? {} : { returnTo: returnToBot },
           mark: "",
           endTime: dueAt,
@@ -969,7 +975,7 @@ async function resolveReturnTo(target, opts = {}) {
       const matches = id.toLowerCase() === lower || name.toLowerCase() === lower || role.toLowerCase() === lower || (bot?.sessionId ?? "").toLowerCase() === lower || aliases.some((a) => typeof a === "string" && a.toLowerCase() === lower);
       if (matches) {
         const targetSession = bot?.sessionId || bot?.id || id;
-        return { sessionId: targetSession, botName: name || id };
+        return { sessionId: targetSession, botName: name || id, botId: id };
       }
     }
   } catch {}
@@ -977,6 +983,85 @@ async function resolveReturnTo(target, opts = {}) {
     return { sessionId: trimmed };
   }
   throw new SessionCreateError("unknown-return-target", `unknown return_to Bot or Session "${trimmed}"; could not resolve to a Bot in state.json or a valid session id.`);
+}
+async function readBotState(path) {
+  try {
+    const raw = await readFile2(path, "utf8");
+    const parsed = JSON.parse(raw);
+    const bots = parsed?.bots;
+    if (typeof bots !== "object" || bots === null || Array.isArray(bots))
+      return;
+    return { bots };
+  } catch {
+    return;
+  }
+}
+function botLabelOf(botId, botName) {
+  if (botName !== undefined && botName !== "")
+    return botName;
+  return botId ?? "the dispatching Bot";
+}
+function currentSessionOf(bot) {
+  const sessionId = bot?.sessionId;
+  return typeof sessionId === "string" ? sessionId : "";
+}
+function botNameOf(bot, fallbackId) {
+  const name = bot?.name;
+  return typeof name === "string" && name !== "" ? name : fallbackId;
+}
+async function resolveBotOfSession(sessionId, opts = {}) {
+  const wanted = (sessionId ?? "").trim();
+  if (wanted === "")
+    return;
+  const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
+  if (state === undefined)
+    return;
+  const bots = Object.entries(state.bots).filter(([, bot2]) => typeof bot2 === "object" && bot2 !== null);
+  for (const [botId2, bot2] of bots) {
+    if (currentSessionOf(bot2) === wanted) {
+      return { botId: botId2, botName: botNameOf(bot2, botId2), sessionId: wanted, matchedBy: "current" };
+    }
+  }
+  const segmentHits = [];
+  for (const [botId2, bot2] of bots) {
+    const segments = Array.isArray(bot2.segments) ? bot2.segments : [];
+    const hit = segments.some((segment) => typeof segment === "object" && segment !== null && segment.sessionId === wanted);
+    if (hit)
+      segmentHits.push([botId2, bot2]);
+  }
+  if (segmentHits.length !== 1)
+    return;
+  const [botId, bot] = segmentHits[0];
+  const current = currentSessionOf(bot);
+  if (current === "")
+    return;
+  return { botId, botName: botNameOf(bot, botId), sessionId: current, matchedBy: "segments" };
+}
+async function resolveDispatcherTarget(record, opts = {}) {
+  const ledgerId = typeof record?.dispatcherSessionId === "string" ? record.dispatcherSessionId : "";
+  const recordedBotId = typeof record?.dispatcherBotId === "string" ? record.dispatcherBotId : "";
+  if (recordedBotId !== "") {
+    const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
+    const bot = state?.bots[recordedBotId];
+    const current = currentSessionOf(bot);
+    if (bot !== undefined && typeof bot === "object" && current !== "") {
+      return { sessionId: current, botId: recordedBotId, botName: botNameOf(bot, recordedBotId), botKnown: true, authoritative: true, source: "bot-id" };
+    }
+    return { sessionId: ledgerId, botId: recordedBotId, botKnown: true, authoritative: false, source: "bot-id" };
+  }
+  if (ledgerId === "")
+    return { sessionId: "", botKnown: false, authoritative: false, source: "legacy" };
+  const bySession = await resolveBotOfSession(ledgerId, opts);
+  if (bySession === undefined)
+    return { sessionId: ledgerId, botKnown: false, authoritative: false, source: "legacy" };
+  return {
+    sessionId: bySession.sessionId,
+    botId: bySession.botId,
+    botName: bySession.botName,
+    botKnown: true,
+    authoritative: true,
+    source: bySession.matchedBy === "current" ? "current-session" : "segments"
+  };
 }
 var LEDGER_FILE = "dispatched-sessions.jsonl";
 function sessionCreateDir(env = process.env, home = homedir2()) {
@@ -1465,6 +1550,7 @@ function createDispatchNotifier(deps = {}) {
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS;
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS;
   const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60000);
+  const botStateOpts = { botStatePath: deps.botStatePath, env: deps.env, home: deps.home };
   const pending = new Map;
   const notified = new Set;
   let retryHandle;
@@ -1574,15 +1660,22 @@ function createDispatchNotifier(deps = {}) {
       await closeOutbox(sessionId, { status: "delivered", closedAt: now(), deliveredAt: record.notifiedAt });
       return "closed";
     }
-    let dispatcher = record.dispatcherSessionId;
-    if (dispatcher === undefined || dispatcher === "") {
+    const dispatching = await resolveDispatcherTarget(record, botStateOpts);
+    let dispatcher = dispatching.sessionId;
+    let authoritative = dispatching.authoritative;
+    let botId = dispatching.botId;
+    if (dispatcher === "") {
       log(`${sessionId} went quiet, but its ledger line has no dispatcherSessionId (it was dispatched before this feature), so no receipt was sent.`);
       await closeOutbox(sessionId, { status: "abandoned", abandonedReason: "dispatcher-gone", closedAt: now() });
       return "closed";
     }
     if (dispatcher === sessionId) {
-      await closeOutbox(sessionId, { status: "abandoned", abandonedReason: "dispatcher-gone", closedAt: now() });
-      return "closed";
+      dispatcher = typeof record.dispatcherSessionId === "string" ? record.dispatcherSessionId : "";
+      authoritative = false;
+      if (dispatcher === "" || dispatcher === sessionId) {
+        await closeOutbox(sessionId, { status: "abandoned", abandonedReason: "dispatcher-gone", closedAt: now() });
+        return "closed";
+      }
     }
     const controller = deps.controllerOf?.();
     if (typeof controller?.resolveAgent !== "function" || typeof controller?.prompt !== "function") {
@@ -1626,9 +1719,12 @@ function createDispatchNotifier(deps = {}) {
     let target = await resolveQuietly(controller, dispatcher);
     if ((target === undefined || target.error !== undefined || target.agent === undefined) && record.returnTo) {
       try {
-        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home });
+        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home });
         if (reResolved.sessionId && reResolved.sessionId !== dispatcher) {
           dispatcher = reResolved.sessionId;
+          authoritative = true;
+          if (reResolved.botId !== undefined)
+            botId = reResolved.botId;
           target = await resolveQuietly(controller, dispatcher);
         }
       } catch {}
@@ -1637,6 +1733,48 @@ function createDispatchNotifier(deps = {}) {
       log(`${sessionId} went quiet, but the dispatching Session ${dispatcher} is gone, so there is nowhere to send the receipt.`);
       await closeOutbox(sessionId, { status: "abandoned", abandonedReason: "dispatcher-gone", closedAt: now() });
       return "closed";
+    }
+    if (!authoritative && dispatching.botKnown) {
+      let ghostId;
+      let alreadyDelivered = false;
+      try {
+        const entries = await readOutbox(outboxPath);
+        const mine = entries.filter((entry) => entry.sessionId === sessionId && kindOf(entry) === "receipt" && entry.status === "pending");
+        const newest = mine.reduce((best, entry) => best === undefined || entry.headSeq > best.headSeq ? entry : best, undefined);
+        if (newest !== undefined) {
+          ghostId = newest.receiptId;
+          alreadyDelivered = newest.deliveredTo === dispatcher && typeof newest.ghostDeliveredAt === "number";
+        }
+      } catch (error) {
+        log(`the receipt outbox could not be read before deciding whether to re-send the receipt for ${sessionId} (${reasonOf(error)}).`);
+      }
+      if (alreadyDelivered)
+        return "pending";
+      try {
+        await controller.prompt({
+          requestId: randomUUID(),
+          sessionId: dispatcher,
+          mode: "queue",
+          content: [{ type: "text", text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }]
+        }, AbortSignal.timeout(NOTIFY_TIMEOUT_MS));
+      } catch (error) {
+        log(`the receipt for ${sessionId} did not go through (${reasonOf(error)}); the next turn to end will try again.`);
+        return "pending";
+      }
+      log(`the receipt for ${sessionId} went to ${dispatcher}, which is not ${botLabelOf(botId, dispatching.botName)}'s current Session; the debt stays pending (delivered-to-ghost).`);
+      if (ghostId !== undefined) {
+        try {
+          await mutateOutbox(outboxPath, (entries) => entries.map((entry) => entry.receiptId === ghostId && entry.status === "pending" ? {
+            ...entry,
+            deliveredTo: dispatcher,
+            ghostDeliveredAt: now(),
+            ...botId === undefined ? {} : { dispatcherBotId: botId }
+          } : entry), now());
+        } catch (error) {
+          log(`the receipt outbox could not record the ghost delivery for ${sessionId} (${reasonOf(error)}).`);
+        }
+      }
+      return "pending";
     }
     try {
       await controller.prompt({
@@ -1655,8 +1793,17 @@ function createDispatchNotifier(deps = {}) {
     } catch (error) {
       log(`the receipt for ${sessionId} was delivered, but the ledger could not record notifiedAt (${reasonOf(error)}).`);
     }
+    if (dispatcher !== record.dispatcherSessionId) {
+      log(`the receipt for ${sessionId} was re-addressed from ${record.dispatcherSessionId} to ${dispatcher} (Bot ${botLabelOf(botId, dispatching.botName)} rotated its Session).`);
+    }
     log(`receipt for ${sessionId} delivered to the dispatching Session ${dispatcher}.`);
-    await closeOutbox(sessionId, { status: "delivered", closedAt: now(), deliveredAt: endTime });
+    await closeOutbox(sessionId, {
+      status: "delivered",
+      closedAt: now(),
+      deliveredAt: endTime,
+      deliveredTo: dispatcher,
+      ...botId === undefined ? {} : { dispatcherBotId: botId }
+    });
     return "delivered";
   }
   async function closeWatch(sessionId, patch = { status: "delivered", closedAt: now() }) {
@@ -1718,17 +1865,41 @@ function createDispatchNotifier(deps = {}) {
     const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY;
     if (now() < dueAt)
       return "pending";
-    let dispatcher = record.dispatcherSessionId;
-    if ((dispatcher === undefined || dispatcher === "") && record.returnTo) {
+    const dispatching = await resolveDispatcherTarget(record, botStateOpts);
+    let dispatcher = dispatching.sessionId;
+    let authoritative = dispatching.authoritative;
+    let botId = dispatching.botId;
+    if ((dispatcher === "" || !authoritative) && record.returnTo) {
       try {
-        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home });
-        if (reResolved.sessionId)
+        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home });
+        if (reResolved.sessionId !== "") {
           dispatcher = reResolved.sessionId;
+          authoritative = true;
+          if (reResolved.botId !== undefined)
+            botId = reResolved.botId;
+        }
       } catch {}
     }
-    if (dispatcher === undefined || dispatcher === "" || dispatcher === sessionId) {
+    if (dispatcher === "" || dispatcher === sessionId) {
       await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
       return "closed";
+    }
+    if (!authoritative && dispatching.botKnown) {
+      const attempts = attemptsOf(entry);
+      if (attempts >= maxAttempts) {
+        log(`the deadline escalation for ${sessionId} kept having no authoritative target; giving up (dispatcher-gone).`);
+        await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
+        return "closed";
+      }
+      log(`the deadline escalation for ${sessionId} cannot be addressed: ${botLabelOf(botId, dispatching.botName)}'s current Session is unknown; the watch stays pending (${attempts + 1}/${maxAttempts}).`);
+      attemptLedger.set(entry.receiptId, attempts + 1);
+      try {
+        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
+        attemptLedger.delete(entry.receiptId);
+      } catch (writeError) {
+        log(`the receipt outbox could not record the deadline check for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
+      }
+      return "pending";
     }
     let target = await resolveQuietly(controller, dispatcher);
     if (target === undefined || target.error !== undefined || target.agent === undefined) {
@@ -1759,7 +1930,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     }
     log(`deadline escalation for ${sessionId} delivered to the dispatching Session ${dispatcher}.`);
     try {
-      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, status: "delivered", closedAt: now(), deadline: { ...item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }, escalated: true } } : item), now());
+      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, status: "delivered", closedAt: now(), deliveredTo: dispatcher, deadline: { ...item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }, escalated: true } } : item), now());
     } catch (error) {
       log(`the deadline watch for ${sessionId} could not be marked escalated on the receipt outbox (${reasonOf(error)}).`);
     }
@@ -1828,6 +1999,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
       sessionId,
       headSeq: reply.seq,
       dispatcherSessionId: dispatcher,
+      ...record.dispatcherBotId === undefined ? {} : { dispatcherBotId: record.dispatcherBotId },
       ...record.returnTo === undefined ? {} : { returnTo: record.returnTo },
       mark,
       ...turn === undefined ? {} : { turn },

@@ -53,6 +53,9 @@ export type ReceiptEntry = {
   sessionId: string
   headSeq: number
   dispatcherSessionId?: string
+  dispatcherBotId?: string
+  deliveredTo?: string
+  ghostDeliveredAt?: number
   returnTo?: string
   mark: string
   turn?: number
@@ -216,15 +219,17 @@ export function pendingDeadlines(entries: ReceiptEntry[], sessionId?: string): R
  * 收口：把这一单还挂着的待办账一次性标成 delivered / abandoned。
  * `options.only` 只收指定那一条；`options.keep` 收这一单的**其它**账（留下指定那条，用于「新终态顶掉旧终态」）。
  */
+export type ReceiptClosePatch = {
+  status: 'delivered' | 'abandoned'
+  closedAt: number
+  deliveredAt?: number
+  abandonedReason?: ReceiptAbandonReason
+} & Partial<Pick<ReceiptEntry, 'deliveredTo' | 'ghostDeliveredAt' | 'dispatcherBotId'>>
+
 export function closeEntry(
   entries: ReceiptEntry[],
   sessionId: string,
-  patch: {
-    status: 'delivered' | 'abandoned'
-    closedAt: number
-    deliveredAt?: number
-    abandonedReason?: ReceiptAbandonReason
-  },
+  patch: ReceiptClosePatch,
   options: { only?: string; keep?: string } = {},
 ): ReceiptEntry[] {
   return entries.map(entry => {

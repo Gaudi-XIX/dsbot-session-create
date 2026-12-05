@@ -23,6 +23,7 @@ import {
   receiptIdOf,
   retryDelayOf,
   type ReceiptAbandonReason,
+  type ReceiptClosePatch,
   type ReceiptEntry,
 } from './outbox'
 import { loadLaunchConfig, type LaunchConfig } from './config'
@@ -755,6 +756,10 @@ export async function createSessionIn(
     returnToBot = resolved.botName ?? args.return_to.trim()
     returnToSessionId = resolved.sessionId
   }
+  const dispatcherBot = targetDispatcherSessionId === undefined
+    ? undefined
+    : await resolveBotOfSession(targetDispatcherSessionId, { botStatePath: opts.botStatePath, env: opts.env, home: opts.home })
+  const dispatcherBotId = dispatcherBot?.botId
   const missing = preflight(ctx)
   if (missing.length > 0) {
     throw new SessionCreateError('host-missing', `this harness is missing ${missing.join(', ')}; no Session was made.`)
@@ -888,6 +893,7 @@ export async function createSessionIn(
           : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
         ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
+        ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
         ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
       })
       const note = ledgerNote === undefined
@@ -920,6 +926,7 @@ export async function createSessionIn(
         ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         team_mode: true,
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
+        ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
         ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
       })
       const note = ledgerNote === undefined
@@ -987,6 +994,7 @@ export async function createSessionIn(
       ...(applied.team_mode === undefined ? {} : { team_mode: applied.team_mode }),
       ...(applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes }),
       ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
+      ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
       ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
     })
   } catch (error) {
@@ -1019,6 +1027,7 @@ export async function createSessionIn(
             enqueueDeadline(entries, {
               sessionId,
               dispatcherSessionId: targetDispatcherSessionId,
+              ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
               ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
               mark: '',
               endTime: dueAt,
@@ -1067,7 +1076,7 @@ export function defaultBotStatePath(env: Record<string, string | undefined> = pr
 export async function resolveReturnTo(
   target: string,
   opts: { botStatePath?: string; env?: Record<string, string | undefined>; home?: string } = {},
-): Promise<{ sessionId: string; botName?: string }> {
+): Promise<{ sessionId: string; botName?: string; botId?: string }> {
   const trimmed = (target ?? '').trim()
   if (trimmed === '') {
     throw new SessionCreateError('invalid-return-to', 'return_to must not be empty.')
@@ -1091,7 +1100,7 @@ export async function resolveReturnTo(
         || aliases.some(a => typeof a === 'string' && a.toLowerCase() === lower)
       if (matches) {
         const targetSession = bot?.sessionId || bot?.id || id
-        return { sessionId: targetSession, botName: name || id }
+        return { sessionId: targetSession, botName: name || id, botId: id }
       }
     }
   } catch {
@@ -1104,6 +1113,117 @@ export async function resolveReturnTo(
     'unknown-return-target',
     `unknown return_to Bot or Session "${trimmed}"; could not resolve to a Bot in state.json or a valid session id.`,
   )
+}
+
+type BotStateEntry = { id?: unknown; name?: unknown; sessionId?: unknown; segments?: unknown }
+
+type BotState = { bots: Record<string, BotStateEntry> }
+
+/** state.json 读不出来（不存在 / 坏 JSON / bots 形状不对）一律 undefined，绝不抛。 */
+async function readBotState(path: string): Promise<BotState | undefined> {
+  try {
+    const raw = await readFile(path, 'utf8')
+    const parsed = JSON.parse(raw) as { bots?: unknown }
+    const bots = parsed?.bots
+    if (typeof bots !== 'object' || bots === null || Array.isArray(bots)) return undefined
+    return { bots: bots as Record<string, BotStateEntry> }
+  } catch {
+    return undefined
+  }
+}
+
+function botLabelOf(botId: string | undefined, botName: string | undefined): string {
+  if (botName !== undefined && botName !== '') return botName
+  return botId ?? 'the dispatching Bot'
+}
+
+function currentSessionOf(bot: BotStateEntry | undefined): string {
+  const sessionId = bot?.sessionId
+  return typeof sessionId === 'string' ? sessionId : ''
+}
+
+function botNameOf(bot: BotStateEntry | undefined, fallbackId: string): string {
+  const name = bot?.name
+  return typeof name === 'string' && name !== '' ? name : fallbackId
+}
+
+/**
+ * 按会话 id 反查 Bot：当前 sessionId 优先；其次 segments[] 且只有一个 Bot 命中才认。
+ * 反查不到、state 读不出来、多个 Bot 同时命中 —— 都返回 undefined（不猜）。
+ */
+export async function resolveBotOfSession(
+  sessionId: string,
+  opts: { botStatePath?: string; env?: Record<string, string | undefined>; home?: string } = {},
+): Promise<{ botId: string; botName: string; sessionId: string; matchedBy: 'current' | 'segments' } | undefined> {
+  const wanted = (sessionId ?? '').trim()
+  if (wanted === '') return undefined
+  const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
+  if (state === undefined) return undefined
+  const bots = Object.entries(state.bots).filter(([, bot]) => typeof bot === 'object' && bot !== null)
+  for (const [botId, bot] of bots) {
+    if (currentSessionOf(bot) === wanted) {
+      return { botId, botName: botNameOf(bot, botId), sessionId: wanted, matchedBy: 'current' }
+    }
+  }
+  const segmentHits: [string, BotStateEntry][] = []
+  for (const [botId, bot] of bots) {
+    const segments = Array.isArray(bot.segments) ? bot.segments : []
+    const hit = segments.some(segment => typeof segment === 'object' && segment !== null && (segment as { sessionId?: unknown }).sessionId === wanted)
+    if (hit) segmentHits.push([botId, bot])
+  }
+  if (segmentHits.length !== 1) return undefined
+  const [botId, bot] = segmentHits[0]
+  const current = currentSessionOf(bot)
+  if (current === '') return undefined
+  return { botId, botName: botNameOf(bot, botId), sessionId: current, matchedBy: 'segments' }
+}
+
+export type DispatcherTarget = {
+  /** 投递目标：Bot 此刻的会话 id，或台账里的旧 id。 */
+  sessionId: string
+  botId?: string
+  botName?: string
+  /** 这一单是否归属某个 Bot —— 决定结清是否受权威条件约束。 */
+  botKnown: boolean
+  /** 目标 id 是否恰等于该 Bot 此刻的 sessionId。 */
+  authoritative: boolean
+  source: 'bot-id' | 'current-session' | 'segments' | 'legacy'
+}
+
+/**
+ * 台账行 / 账条目 → 投递目标。四层依次降级，每层失败都往下走、不抛：
+ * ① 派单期记下的 dispatcherBotId → 该 Bot 此刻的 sessionId；
+ * ② 反查「bots[*].sessionId 等于台账 id」；
+ * ③ 反查 bots[*].segments[].sessionId（唯一命中才认）；
+ * ④ 都不命中 → 台账 id（今天的行为）。
+ */
+export async function resolveDispatcherTarget(
+  record: { dispatcherSessionId?: unknown; dispatcherBotId?: unknown },
+  opts: { botStatePath?: string; env?: Record<string, string | undefined>; home?: string } = {},
+): Promise<DispatcherTarget> {
+  const ledgerId = typeof record?.dispatcherSessionId === 'string' ? record.dispatcherSessionId : ''
+  const recordedBotId = typeof record?.dispatcherBotId === 'string' ? record.dispatcherBotId : ''
+  if (recordedBotId !== '') {
+    const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
+    const bot = state?.bots[recordedBotId]
+    const current = currentSessionOf(bot)
+    if (bot !== undefined && typeof bot === 'object' && current !== '') {
+      return { sessionId: current, botId: recordedBotId, botName: botNameOf(bot, recordedBotId), botKnown: true, authoritative: true, source: 'bot-id' }
+    }
+    // Bot 已不存在、或此刻没有会话：botKnown 由派单期记下的身份决定，不由本次读盘成败决定。
+    return { sessionId: ledgerId, botId: recordedBotId, botKnown: true, authoritative: false, source: 'bot-id' }
+  }
+  if (ledgerId === '') return { sessionId: '', botKnown: false, authoritative: false, source: 'legacy' }
+  const bySession = await resolveBotOfSession(ledgerId, opts)
+  if (bySession === undefined) return { sessionId: ledgerId, botKnown: false, authoritative: false, source: 'legacy' }
+  return {
+    sessionId: bySession.sessionId,
+    botId: bySession.botId,
+    botName: bySession.botName,
+    botKnown: true,
+    authoritative: true,
+    source: bySession.matchedBy === 'current' ? 'current-session' : 'segments',
+  }
 }
 
 export const LEDGER_FILE = 'dispatched-sessions.jsonl'
@@ -1143,6 +1263,7 @@ export type DispatchRecord = {
   deadlineMinutes?: number
   failed?: string
   dispatcherSessionId?: string
+  dispatcherBotId?: string
   returnTo?: string
   lastReadSeq?: number
   lastReadAt?: number
@@ -1898,6 +2019,7 @@ export type NotifierDeps = {
   log?: (line: string) => void
   env?: Record<string, string | undefined>
   home?: string
+  botStatePath?: string
   /** 回执待办账的落点，缺省按 `defaultOutboxPath` 从台账目录算（见 `src/outbox.ts`）。 */
   outboxPath?: string
   /** deadline watch 的只读检查间隔，缺省 60 秒。 */
@@ -2003,6 +2125,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS
   const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60_000)
+  const botStateOpts = { botStatePath: deps.botStatePath, env: deps.env, home: deps.home }
 
   const pending = new Map<string, PendingQuiet>()
   // 同一实例内「这一段静默期已经投过」的会话。turn/start 时清掉：新一轮跑完允许再投一条。
@@ -2021,7 +2144,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /** 收口账上这一单（还欠着的那些）。盘上失败只出声。 */
   async function closeOutbox(
     sessionId: string,
-    patch: { status: 'delivered' | 'abandoned'; closedAt: number; deliveredAt?: number; abandonedReason?: ReceiptAbandonReason },
+    patch: ReceiptClosePatch,
     options: { only?: string; keep?: string } = {},
   ): Promise<void> {
     try {
@@ -2152,16 +2275,23 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       await closeOutbox(sessionId, { status: 'delivered', closedAt: now(), deliveredAt: record.notifiedAt })
       return 'closed'
     }
-    let dispatcher = record.dispatcherSessionId
-    if (dispatcher === undefined || dispatcher === '') {
+    const dispatching = await resolveDispatcherTarget(record, botStateOpts)
+    let dispatcher = dispatching.sessionId
+    let authoritative = dispatching.authoritative
+    let botId = dispatching.botId
+    if (dispatcher === '') {
       log(`${sessionId} went quiet, but its ledger line has no dispatcherSessionId (it was dispatched before this feature), so no receipt was sent.`)
       await closeOutbox(sessionId, { status: 'abandoned', abandonedReason: 'dispatcher-gone', closedAt: now() })
       return 'closed'
     }
     // 自己派给自己（不该发生）：不投，免得自己把自己叫醒。
     if (dispatcher === sessionId) {
-      await closeOutbox(sessionId, { status: 'abandoned', abandonedReason: 'dispatcher-gone', closedAt: now() })
-      return 'closed'
+      dispatcher = typeof record.dispatcherSessionId === 'string' ? record.dispatcherSessionId : ''
+      authoritative = false
+      if (dispatcher === '' || dispatcher === sessionId) {
+        await closeOutbox(sessionId, { status: 'abandoned', abandonedReason: 'dispatcher-gone', closedAt: now() })
+        return 'closed'
+      }
     }
     const controller = deps.controllerOf?.()
     if (typeof controller?.resolveAgent !== 'function' || typeof controller?.prompt !== 'function') {
@@ -2219,9 +2349,12 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     let target = await resolveQuietly(controller, dispatcher)
     if ((target === undefined || target.error !== undefined || target.agent === undefined) && record.returnTo) {
       try {
-        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home })
+        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home })
         if (reResolved.sessionId && reResolved.sessionId !== dispatcher) {
           dispatcher = reResolved.sessionId
+          // returnTo 解析出的就是 Bot 此刻的会话（D8）⇒ 按权威处理。
+          authoritative = true
+          if (reResolved.botId !== undefined) botId = reResolved.botId
           target = await resolveQuietly(controller, dispatcher)
         }
       } catch {
@@ -2232,6 +2365,63 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       log(`${sessionId} went quiet, but the dispatching Session ${dispatcher} is gone, so there is nowhere to send the receipt.`)
       await closeOutbox(sessionId, { status: 'abandoned', abandonedReason: 'dispatcher-gone', closedAt: now() })
       return 'closed'
+    }
+    if (!authoritative && dispatching.botKnown) {
+      // 非权威目标：只投一次，账上留 delivered-to-ghost，债继续挂着重试（D4/D5）。
+      let ghostId: string | undefined
+      let alreadyDelivered = false
+      try {
+        const entries = await readOutbox(outboxPath)
+        const mine = entries.filter(entry => entry.sessionId === sessionId && kindOf(entry) === 'receipt' && entry.status === 'pending')
+        const newest = mine.reduce<ReceiptEntry | undefined>(
+          (best, entry) => (best === undefined || entry.headSeq > best.headSeq ? entry : best),
+          undefined,
+        )
+        if (newest !== undefined) {
+          ghostId = newest.receiptId
+          alreadyDelivered = newest.deliveredTo === dispatcher && typeof newest.ghostDeliveredAt === 'number'
+        }
+      } catch (error) {
+        log(`the receipt outbox could not be read before deciding whether to re-send the receipt for ${sessionId} (${reasonOf(error)}).`)
+      }
+      if (alreadyDelivered) return 'pending'
+      try {
+        await controller.prompt(
+          {
+            requestId: randomUUID(),
+            sessionId: dispatcher,
+            mode: 'queue',
+            content: [{ type: 'text', text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }],
+          },
+          AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
+        )
+      } catch (error) {
+        log(`the receipt for ${sessionId} did not go through (${reasonOf(error)}); the next turn to end will try again.`)
+        return 'pending'
+      }
+      log(`the receipt for ${sessionId} went to ${dispatcher}, which is not ${botLabelOf(botId, dispatching.botName)}'s current Session; the debt stays pending (delivered-to-ghost).`)
+      if (ghostId !== undefined) {
+        try {
+          await mutateOutbox(
+            outboxPath,
+            entries =>
+              entries.map(entry =>
+                entry.receiptId === ghostId && entry.status === 'pending'
+                  ? {
+                      ...entry,
+                      deliveredTo: dispatcher,
+                      ghostDeliveredAt: now(),
+                      ...(botId === undefined ? {} : { dispatcherBotId: botId }),
+                    }
+                  : entry,
+              ),
+            now(),
+          )
+        } catch (error) {
+          log(`the receipt outbox could not record the ghost delivery for ${sessionId} (${reasonOf(error)}).`)
+        }
+      }
+      return 'pending'
     }
     try {
       await controller.prompt(
@@ -2253,8 +2443,17 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     } catch (error) {
       log(`the receipt for ${sessionId} was delivered, but the ledger could not record notifiedAt (${reasonOf(error)}).`)
     }
+    if (dispatcher !== record.dispatcherSessionId) {
+      log(`the receipt for ${sessionId} was re-addressed from ${record.dispatcherSessionId} to ${dispatcher} (Bot ${botLabelOf(botId, dispatching.botName)} rotated its Session).`)
+    }
     log(`receipt for ${sessionId} delivered to the dispatching Session ${dispatcher}.`)
-    await closeOutbox(sessionId, { status: 'delivered', closedAt: now(), deliveredAt: endTime })
+    await closeOutbox(sessionId, {
+      status: 'delivered',
+      closedAt: now(),
+      deliveredAt: endTime,
+      deliveredTo: dispatcher,
+      ...(botId === undefined ? {} : { dispatcherBotId: botId }),
+    })
     return 'delivered'
   }
 
@@ -2348,18 +2547,52 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     if (now() < dueAt) return 'pending'
 
     // 到期升级：向派活方（缺派活方 id 时沿 returnTo 找）投一次请人介入。
-    let dispatcher = record.dispatcherSessionId
-    if ((dispatcher === undefined || dispatcher === '') && record.returnTo) {
+    const dispatching = await resolveDispatcherTarget(record, botStateOpts)
+    let dispatcher = dispatching.sessionId
+    let authoritative = dispatching.authoritative
+    let botId = dispatching.botId
+    if ((dispatcher === '' || !authoritative) && record.returnTo) {
       try {
-        const reResolved = await resolveReturnTo(record.returnTo, { env: deps.env, home: deps.home })
-        if (reResolved.sessionId) dispatcher = reResolved.sessionId
+        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home })
+        if (reResolved.sessionId !== '') {
+          dispatcher = reResolved.sessionId
+          authoritative = true
+          if (reResolved.botId !== undefined) botId = reResolved.botId
+        }
       } catch {
         // ignore re-resolve failure
       }
     }
-    if (dispatcher === undefined || dispatcher === '' || dispatcher === sessionId) {
+    if (dispatcher === '' || dispatcher === sessionId) {
       await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
       return 'closed'
+    }
+    if (!authoritative && dispatching.botKnown) {
+      // deadline 的目的是叫人介入：投给死会话既没人读、又会把它叫醒（D7）。不投、不关 watch，计次。
+      const attempts = attemptsOf(entry)
+      if (attempts >= maxAttempts) {
+        log(`the deadline escalation for ${sessionId} kept having no authoritative target; giving up (dispatcher-gone).`)
+        await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
+        return 'closed'
+      }
+      log(`the deadline escalation for ${sessionId} cannot be addressed: ${botLabelOf(botId, dispatching.botName)}'s current Session is unknown; the watch stays pending (${attempts + 1}/${maxAttempts}).`)
+      attemptLedger.set(entry.receiptId, attempts + 1)
+      try {
+        await mutateOutbox(
+          outboxPath,
+          entries =>
+            entries.map(item =>
+              item.receiptId === entry.receiptId && item.status === 'pending'
+                ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
+                : item,
+            ),
+          now(),
+        )
+        attemptLedger.delete(entry.receiptId)
+      } catch (writeError) {
+        log(`the receipt outbox could not record the deadline check for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
+      }
+      return 'pending'
     }
     let target = await resolveQuietly(controller, dispatcher)
     if (target === undefined || target.error !== undefined || target.agent === undefined) {
@@ -2406,7 +2639,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
         entries =>
           entries.map(item =>
             item.receiptId === entry.receiptId && item.status === 'pending'
-              ? { ...item, status: 'delivered', closedAt: now(), deadline: { ...(item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }), escalated: true } }
+              ? { ...item, status: 'delivered', closedAt: now(), deliveredTo: dispatcher, deadline: { ...(item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }), escalated: true } }
               : item,
           ),
         now(),
@@ -2503,6 +2736,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       sessionId,
       headSeq: reply.seq,
       dispatcherSessionId: dispatcher,
+      ...(record.dispatcherBotId === undefined ? {} : { dispatcherBotId: record.dispatcherBotId }),
       ...(record.returnTo === undefined ? {} : { returnTo: record.returnTo }),
       mark,
       ...(turn === undefined ? {} : { turn }),
@@ -2702,7 +2936,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
  * （另外三个工具照常工作）—— 不静默降级，也不因此连累 preflight。
  * 挂完监听立刻补投一次盘上欠着的回执：宿主重启后派活方该收到的那条，靠的就是这一步。
  */
-export function installDispatchNotify(ctx: HostCtx, opts: { quietMs?: number; ledger?: string } = {}): DispatchNotifier | undefined {
+export function installDispatchNotify(ctx: HostCtx, opts: Pick<NotifierDeps, 'quietMs' | 'ledger' | 'botStatePath'> = {}): DispatchNotifier | undefined {
   const on = ctx?.on
   if (typeof on !== 'function') {
     console.warn('[dsbot-session-create] this harness context has no `on`, so a Session that finishes cannot report back by itself; read_session_transcript still works.')
