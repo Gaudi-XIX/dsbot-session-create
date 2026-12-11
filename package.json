@@ -10,6 +10,10 @@
     "workspace"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gaudi-XIX/dsbot-session-create.git"
+  },
   "type": "module",
   "main": "index.js",
   "exports": {
