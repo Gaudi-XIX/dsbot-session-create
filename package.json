@@ -1,7 +1,7 @@
 {
   "name": "dsbot-session-create",
   "version": "0.13.1",
-  "description": "A DSH plugin that gives a Session four tools: create_session (open a new Session in a named workspace or existing folder, follow the host default model or a model you name explicitly, and deliver one prompt into it), session_message (splice a message into a running Session, or queue it into an idle one so the work continues in place), read_session_transcript, and list_dispatched_sessions.",
+  "description": "给 DSH 加四个会话工具的宿主插件。放弃界面与云端中转，直接调用宿主会话控制器；派会话默认跟随宿主全局模型、全权限档，停下的会话一律续投同一条不另开。终态回执落盘必达；终态标记只管回执，不拦续投。",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",

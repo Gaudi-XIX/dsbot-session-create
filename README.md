@@ -183,7 +183,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 第二段的结论行取自被派会话最终答复里**第一个有内容的行**：去掉行首 markdown 标记（`#`、`-`、`>`、`|` 等）与多余空白，截到 `CONCLUSION_LINE_CLIP`（200 字符）以内，超长时以省略号收口。全文不塞进回执（0.8.0 最多搬 2000 字符，正是这次改掉的成本项），同一行末尾的指针给出 `read_session_transcript` 的取法。结论行取不到时第二段退回标记本身加指针，**不会退化成只有首行**——派活人始终知道这一单的结果。
 
-**投递面没变**：回执仍只投给台账里的 `dispatcherSessionId`（派遣者）那一侧。插件够不着派遣者的上游——它只拿得到调用方会话 id，而「这一回合的答复自动回流给发消息的 Bot」是宿主对 `[Message from …]` 类回合的行为。结论送到派遣者之后怎么转给最初的请求方，由宿主的回合路由决定，不在本插件内。
+**投递目标是派活 Bot 的当前会话，不是派单那刻的 id**：0.13.1 起回执按台账里的 `dispatcherBotId` 解析目标——① 该 Bot 此刻的 `sessionId`；②「`bots[*].sessionId` 等于台账 id」反查；③ `bots[*].segments[].sessionId` 唯一命中；④ 都不命中才退回台账 id。只有解析结果确实等于该 Bot 当前会话（权威目标）时才写 `notifiedAt` 并 `delivered`；Bot 已知、但目标不是它此刻的会话时，只投一次并记 `deliveredTo` + `ghostDeliveredAt`，账仍 `pending`、继续重试，不把回执静默结清在没人读的旧段上。插件够不着派活方的上游——结论送到派活 Bot 之后怎么转给最初的请求方，由宿主的回合路由决定，不在本插件内。
 
 - **只认正常收尾**：`aborted`（关停/叫停）、`interrupted`（重启掐断）、`error`、`blocked`、`max-tokens`，以及认不出来的取值，一律不进静默窗口、一个回执都不发（`COMPLETED_REASON`，门一）。取值来自 2026-11-03 全扫本机 `<DSH_HOME>/data/sessions/**`（当日 1,740 份文件、7,851 条 `turn/end`）的统计：`completed` 6,914 / `aborted` 464 / `error` 171 / `blocked` 153 / `interrupted` 121 / `max-tokens` 29。
 - **还在等自己派的活就不算收口**：台账里 `dispatcherSessionId` 指向它、宿主又报着没停的子会话，说明它是在等它们（`firstBusyChild`，门三）。等的时候不投；子会话停下、它被叫醒再跑一轮、这一轮没有在跑的子会话，才投。
@@ -209,7 +209,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 - **落点**：与派送台账**同目录**的 `receipt-outbox.json`（跟着台账走，见下条两个 env）。整份文件是一个 `ReceiptEntry[]`，原子替换写入（`tmp` + `rename`），不会出现半截账。
 - **两个 env**：`DSH_SESSION_CREATE_OUTBOX` 覆盖落点路径；`DSH_SESSION_CREATE_OUTBOX_DISABLE=1` 关掉记账（投递照旧，只是重启后不再补投）。
-- **记什么**：`receiptId`、`sessionId`、`headSeq`（终态消息的事件序号）、`dispatcherSessionId`、`returnTo`、`mark`、`turn`、`reason`、`endTime`、`status`（`pending` / `delivered` / `abandoned`）、`attempts`、`createdAt`、`lastAttemptAt`、`deliveredAt`、`closedAt`、`abandonedReason`。
+- **记什么**：`receiptId`、`sessionId`、`headSeq`（终态消息的事件序号）、`dispatcherSessionId`、`dispatcherBotId`、`deliveredTo`、`ghostDeliveredAt`、`returnTo`、`mark`、`turn`、`reason`、`endTime`、`status`（`pending` / `delivered` / `abandoned`）、`attempts`、`createdAt`、`lastAttemptAt`、`deliveredAt`、`closedAt`、`abandonedReason`。
 - **去重键 `receiptId = <sessionId>@<headSeq>`**：同一段终态，无论在内存里重试几次、宿主重启后重扫几次，读到的都是同一条 assistant 消息、同一个 seq，天然幂等——不需要额外的时间窗去重。
 - **记账点前移到 `turn/end`**：不等 120 秒静默窗口。崩溃窗口从「整整一个静默期」缩到「一次 page 读取」，并且「欠不欠」与「能不能投」解耦——门四之后的任何一道门失败都不再丢账。
 - **重启补投的触发点只有一处**：`installDispatchNotify()` 挂完 `session/event` 监听立刻 `reconcile()` 扫一遍盘（重试另有独立的单槽定时器回调，不算补投触发点）。进程刚起时内存里没有任何待投状态，这是唯一能重建它的时机。
@@ -289,7 +289,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 ```bash
 bun run build   # src/*.ts → index.js（@deepseek-ai/dsh-tools 保持 external）
-bun test        # 214 个测试、5 个文件；plugin.test.ts 测的是构建产物，跑前先 build
+bun test        # 293 个测试、8 个文件；plugin.test.ts 测的是构建产物，跑前先 build
 ```
 
 类型检查（本仓不带 `typescript` 与 `@types/node` 依赖，用现成的那份就行）：
@@ -310,11 +310,11 @@ node <某个 node_modules>/typescript/bin/tsc --noEmit -p . --typeRoots <同一�
 
 ## 已验证 / 尚未验证
 
-**已验证（2026-11-28 实测，由 scripts/doc-stats.py 生成）**
+**已验证（2026-12-12 实测，由 scripts/doc-stats.py 生成）**
 
-- `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（86,590 B / sha256 f437c05bc123f82aaffe632ad70c61109a2d1bd1bbc520cf64769cf3cde2088b）。
-- `bun test`：230 pass / 0 fail / 839 次断言，6 个文件（bun 1.3.13）。
-- `tsc --noEmit -p . --typeRoots <现成的 node_modules>/@types`（借一份现成的 `typescript` 与 `@types/node`，见「开发」）：0 个错误。**不带 `--typeRoots` 会报 `error TS2688: Cannot find type definition file for 'node'.` 并退出码 2**——本仓没有自己的 `node_modules`。
+- `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（126,053 B / sha256 e06b1d2a15af176fc15210d524e37292bc8251bd09c0a6120e716743800eb1bf）。
+- `bun test`：293 pass / 0 fail / 1185 次断言，8 个文件（bun 1.3.13）。
+- `tsc --noEmit -p . --typeRoots <现成的 node_modules>/@types`（借一份现成的 `typescript` 与 `@types/node`，见「开发」）：0 个错误（本机已无现成的 `typescript` 可借，本次发版未复跑，读数为 2026-11-28 首验）。**不带 `--typeRoots` 会报 `error TS2688: Cannot find type definition file for 'node'.` 并退出码 2**——本仓没有自己的 `node_modules`。
 - 0.2.0 那份构建的**描述文本确实在真实宿主里加载过**：宿主会话的工具表里 `create_session` 带上了 `model` 参数与 `auto` 权限段（`never the host's global default`、`DSBOT_ALLOW_RESTRICTIVE_PERMISSION`），说明 profile 挂的就是本仓的 `index.js`。0.4.0、0.5.0 与 0.6.0 的改动都要重启宿主之后才生效（重启只能由用户执行）。
 
 **尚未验证**
