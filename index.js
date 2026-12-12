@@ -1556,6 +1556,7 @@ function createDispatchNotifier(deps = {}) {
   let retryHandle;
   let retryAt = Number.POSITIVE_INFINITY;
   const attemptLedger = new Map;
+  let lane = Promise.resolve();
   function attemptsOf(entry) {
     return Math.max(entry.attempts, attemptLedger.get(entry.receiptId) ?? 0);
   }
@@ -2018,7 +2019,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
       log(`the receipt for ${sessionId} could not be written to the receipt outbox (${reasonOf(error)}); it will only be delivered while this host keeps running.`);
     }
   }
-  async function reconcile() {
+  async function reconcileOnce() {
     const report = { pending: 0, delivered: 0, closed: 0, abandoned: 0 };
     let owed;
     try {
@@ -2093,6 +2094,18 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     await armFromOutbox();
     return report;
   }
+  function serialize(task) {
+    const next = lane.then(task, task);
+    lane = next.then(() => {
+      return;
+    }, () => {
+      return;
+    });
+    return next;
+  }
+  function reconcile() {
+    return serialize(reconcileOnce);
+  }
   async function handle(session, event) {
     const sessionId = typeof session?.id === "string" ? session.id : undefined;
     if (sessionId === undefined || sessionId === "")
@@ -2131,7 +2144,8 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     const endTime = now();
     const handle2 = setTimer(() => {
       pending.delete(sessionId);
-      return deliver(sessionId, endTime, turn, reason).then(async (outcome) => {
+      return serialize(async () => {
+        const outcome = await deliver(sessionId, endTime, turn, reason);
         if (outcome === "pending")
           await armFromOutbox();
       });

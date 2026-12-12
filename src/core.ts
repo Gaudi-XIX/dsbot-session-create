@@ -2137,6 +2137,13 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   // 这份进程内账记「这一单实际试了几次」（绝对次数），判定取 max(盘上值, 本账)；写盘成功即回填并清键。
   const attemptLedger = new Map<string, number>()
 
+  /**
+   * 投递串行 lane：一次只跑一条「读 pending 账 → 投 prompt → 写成功标记」的链。
+   * 两条重叠的 pass 都会在成功标记落盘之前读到同一条 pending 账，于是各投一次；
+   * 宿主只按调用方给的 requestId 去重，而每次尝试都是新的 randomUUID，挡不住第二次。
+   */
+  let lane: Promise<unknown> = Promise.resolve()
+
   function attemptsOf(entry: ReceiptEntry): number {
     return Math.max(entry.attempts, attemptLedger.get(entry.receiptId) ?? 0)
   }
@@ -2766,7 +2773,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
    * 以及重试定时器到点。同一单只认最新那条；欠太多次的按 `maxAttempts` 认输并收口。
    * 每次仍欠着就再排一个定时器 —— 只有账上确实还欠着时才有定时器，清空即摘掉（不常驻）。
    */
-  async function reconcile(): Promise<ReconcileReport> {
+  async function reconcileOnce(): Promise<ReconcileReport> {
     const report: ReconcileReport = { pending: 0, delivered: 0, closed: 0, abandoned: 0 }
     let owed: ReceiptEntry[]
     try {
@@ -2857,6 +2864,23 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     return report
   }
 
+  /**
+   * 排队执行：后一个任务在前一个任务整条链（含写盘）落地后才开始。
+   * 串行而非「在跑就早退」：早退会丢掉「这一轮跑完还有人要跑」的事实，串行链天然补跑下一轮。
+   */
+  function serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = lane.then(task, task)
+    lane = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  function reconcile(): Promise<ReconcileReport> {
+    return serialize(reconcileOnce)
+  }
+
   async function handle(session: NotifySession | undefined, event: NotifyEvent | undefined): Promise<void> {
     // 形状照抄 ds-bot 的同形监听（resume.js:179-185、turns.js:366-373）：先认 id，再认事件。
     const sessionId = typeof session?.id === 'string' ? session.id : undefined
@@ -2902,8 +2926,10 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     const endTime = now()
     const handle = setTimer(() => {
       pending.delete(sessionId)
-      // 投不出去（还欠着）就排一次重试，退避档按账上 attempts 取 —— 不再投了就摘掉定时器。
-      return deliver(sessionId, endTime, turn, reason).then(async outcome => {
+      // 与 reconcile 共用同一条 lane：静默窗口到点的投递不能和一次对账 pass 同时读同一条 pending 账。
+      return serialize(async () => {
+        // 投不出去（还欠着）就排一次重试，退避档按账上 attempts 取 —— 不再投了就摘掉定时器。
+        const outcome = await deliver(sessionId, endTime, turn, reason)
         if (outcome === 'pending') await armFromOutbox()
       })
     }, quietMs)

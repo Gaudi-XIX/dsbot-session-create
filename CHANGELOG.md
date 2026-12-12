@@ -2,6 +2,15 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.13.2 · 2026-12-12
+
+**回执不再重复投递：投递链串行化（同一张回执在派活会话里出现两次）**
+
+- **成因**：`reconcile()` 没有单飞，两条重叠的 pass 都会在成功标记落盘之前读到同一条 pending 账，于是各投一次 `controller.prompt`。宿主只按调用方给的 `requestId` 去重（`dsh-api-session-controller` 的 `hasPromptRequest`，`rpcId` 就是 `request.requestId`），而每次尝试都是新的 `randomUUID()`，挡不住第二次。能起第二个 pass 的入口：`armRetry` 的回调一开始就清空 `retryHandle`，pass 执行期间的任何 `armFromOutbox()` 都能再排一个定时器，过期 deadline watch 让这个间隔恒为 1 ms；`handle` 的静默窗口回调又直接调 `deliver`，与 reconcile 之间没有任何互斥。盘上实证（2026-12-12 派活会话 `session-d171b83c-…` 的账本）：11:49:19.136 与 .685 两条逐字相同的 deadline、.695 与 .706 两条逐字相同的 receipt，四个 rpcId 各不相同；outbox 该单只有一条 `delivered / attempts 0`。探针复现：并发两次 `reconcile()` → 两次 prompt、outbox 终态 `delivered / attempts 0`，与现场指纹逐项一致。
+- **改动**：`src/core.ts` 的 `createDispatchNotifier` 内新增 `lane` 与 `serialize(task)`（单链 promise 队列）；原 `reconcile` 改名为 `reconcileOnce`，对外 `reconcile()` 走 `serialize`；`handle` 的静默窗口回调改为在同一 lane 内执行 `deliver` + 必要的 `armFromOutbox`。串行而非「在跑就早退」：早退会丢掉「这一轮跑完还有人要跑」的事实。不写「预写占位」、不改 `requestId` 生成策略（用 receiptId 做稳定键会让真实失败后的重试被自己的幂等键吃掉）。`test/notify.test.ts` 补两例回归（并发 `reconcile()`、静默窗口与 `reconcile()` 同时启动，均把 prompt 压 30 ms 强制重叠）。`index.js` 由 `bun run build` 重建，不手改产物。
+- **实测读数**：`bun test` = 295 pass / 0 fail / 1194 expect() calls / 295 tests across 8 files（基线 293 pass，本版净增 2 例；构建前后各跑一次均全绿）；`bun run build`（bun 1.3.13）重建 `index.js` 126.35 KB（126,354 字节，sha256 `c81ea10e2c27d983762f24840054b0ca1c9a29716c3d3417be40640b7f958d52`），产物内 `serialize` 命中 3、`reconcileOnce` 命中 2。
+- **已知残留**：崩溃窗口（prompt 已入队、进程在写成功标记前退出）重启后仍可能重投一次——宿主去重键由调用方生成，插件侧无法在跨进程范围去重；本版只消除进程内重叠窗口。
+
 ## 0.13.1 · 2026-12-05
 
 **派单回执的目标按 Bot 身份解析：权威才结清，非权威目标记 delivered-to-ghost 继续重试**

@@ -1326,3 +1326,50 @@ describe('完成回执：接线', () => {
     }
   })
 })
+
+describe('投递串行化：同一张回执不会投两次', () => {
+  /**
+   * 事故形态（2026-12-12）：两条 reconcile pass 在成功标记落盘之前重叠，
+   * 各自把同一条 pending 账投一次 —— 派活会话里同一张回执出现两次。
+   * 这里把 prompt 压 30 ms，保证两次 pass 真的在投递窗口里重叠。
+   */
+  async function seedPending(h: ReturnType<typeof harness>): Promise<void> {
+    await seed(h.ledgerPath)
+    const originalPrompt = h.controller.prompt
+    h.controller.prompt = async (options: Record<string, unknown>) => {
+      await new Promise(resolve => setTimeout(resolve, 30))
+      return originalPrompt(options)
+    }
+    await endTurn(h.notifier, 1)
+    await waitFor(async () => (await readOutbox(h.outboxPath)).some(entry => entry.status === 'pending'), 'the receipt to land in the outbox')
+  }
+
+  test('两个并发 reconcile() 只投一次，第二个 pass 读到的是已投出的账', async () => {
+    const h = harness('overlap-reconcile')
+    await seedPending(h)
+
+    const reports = await Promise.all([h.notifier.reconcile(), h.notifier.reconcile()])
+
+    expect(h.prompts).toHaveLength(1)
+    expect(h.prompts[0].sessionId).toBe('chief-1')
+    // 先跑的那个 pass 投出去，后跑的那个什么都不欠。
+    expect(reports.map(report => report.delivered)).toEqual([1, 0])
+    expect(reports.map(report => report.pending)).toEqual([0, 0])
+    const after = await readOutbox(h.outboxPath)
+    expect(after.filter(entry => entry.status === 'delivered')).toHaveLength(1)
+    expect(after.filter(entry => entry.status === 'pending')).toHaveLength(0)
+  })
+
+  test('静默窗口到点与 reconcile() 同时启动，也只投一次', async () => {
+    const h = harness('overlap-quiet')
+    await seedPending(h)
+
+    h.tick(QUIET_WINDOW_MS)
+    await Promise.all([fire(h.timers[0]), h.notifier.reconcile()])
+
+    expect(h.prompts).toHaveLength(1)
+    expect(h.prompts[0].sessionId).toBe('chief-1')
+    const after = await readOutbox(h.outboxPath)
+    expect(after.filter(entry => entry.status === 'delivered')).toHaveLength(1)
+  })
+})
