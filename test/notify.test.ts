@@ -1373,3 +1373,60 @@ describe('投递串行化：同一张回执不会投两次', () => {
     expect(after.filter(entry => entry.status === 'delivered')).toHaveLength(1)
   })
 })
+
+describe('双实例并发投同一张回执只出一条通知', () => {
+  test('两实例 requestId 相同，宿主去重后真正投递一条，台账去重视图与 outbox 各收敛为一', async () => {
+    const name = 'dual-instance-dedup'
+    const a = harness(name)
+    const b = harness(name)
+    await seed(a.ledgerPath)
+    const origPrompt = a.controller.prompt
+    a.controller.prompt = async (options: Record<string, unknown>) => {
+      await new Promise(resolve => setTimeout(resolve, 30))
+      return origPrompt(options)
+    }
+    await endTurn(a.notifier, 1)
+    await waitFor(async () => (await readOutbox(a.outboxPath)).some(entry => entry.status === 'pending'), 'the pending receipt to land')
+
+    // 模拟宿主 requestId 去重：命中返回 accepted:true（不抛错），未命中才真正投递。
+    // 宿主证据：dsh-api-session-controller/src/commands.ts:348/374/389/403。
+    const seen = new Set<unknown>()
+    const allCalls: Record<string, unknown>[] = []
+    const wrap = (h: ReturnType<typeof harness>) => {
+      const base = h.controller.prompt
+      h.controller.prompt = async (options: Record<string, unknown>) => {
+        allCalls.push(options)
+        if (seen.has(options.requestId)) return true
+        seen.add(options.requestId)
+        return base(options)
+      }
+    }
+    wrap(a)
+    wrap(b)
+    await Promise.all([a.notifier.reconcile(), b.notifier.reconcile()])
+
+    // A：两实例各调一次 prompt，且生成的 requestId 完全相等（稳定键生效）。
+    const promptCallCount = allCalls.length
+    expect(promptCallCount).toBe(2)
+    expect(allCalls[0].requestId).toBe(allCalls[1].requestId)
+
+    // B：宿主去重后真正投递恰好一条 —— 主诉「用户只收到一条通知」的直接证明。
+    const deliveredCount = a.prompts.length + b.prompts.length
+    expect(deliveredCount).toBe(1)
+
+    // C：readLedger 按 sessionId 去重的视图里恰好一条 notifiedAt。
+    const ledger = await readLedger(a.ledgerPath)
+    const notifiedRows = ledger.filter(row => row.sessionId === 'sess-1' && typeof row.notifiedAt === 'number')
+    expect(notifiedRows).toHaveLength(1)
+
+    // D：outbox 只有一条 delivered。
+    const outbox = await readOutbox(a.outboxPath)
+    expect(outbox.filter(entry => entry.status === 'delivered')).toHaveLength(1)
+
+    // E：台账原始追加行数 >=2 是已接受的无害副作用（写层追加、读层去重），
+    //    只输出读数供 evidence-table §G 留痕，不作失败判据。
+    const rawLedger = await (await import('node:fs/promises')).readFile(a.ledgerPath, 'utf8')
+    const rawNotifiedLines = rawLedger.split(String.fromCharCode(10)).filter(line => line.includes('"notifiedAt"')).length
+    console.log('DUAL promptCallCount=', promptCallCount, 'deliveredCount=', deliveredCount, 'rawNotifiedLines=', rawNotifiedLines)
+  })
+})

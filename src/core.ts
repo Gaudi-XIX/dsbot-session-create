@@ -2550,7 +2550,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       try {
         await controller.prompt(
           {
-            requestId: randomUUID(),
+            requestId: receiptIdOf(sessionId, endTime),
             sessionId: dispatcher,
             mode: 'queue',
             content: [{ type: 'text', text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }],
@@ -2588,7 +2588,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     try {
       await controller.prompt(
         {
-          requestId: randomUUID(),
+          requestId: receiptIdOf(sessionId, endTime),
           sessionId: dispatcher,
           mode: 'queue', // 回执是给派活人的旁路通报：排到下一轮，不去打断他手头正在跑的那一轮
           content: [{ type: 'text', text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }],

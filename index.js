@@ -2011,7 +2011,7 @@ function createDispatchNotifier(deps = {}) {
         return "pending";
       try {
         await controller.prompt({
-          requestId: randomUUID(),
+          requestId: receiptIdOf(sessionId, endTime),
           sessionId: dispatcher,
           mode: "queue",
           content: [{ type: "text", text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }]
@@ -2037,7 +2037,7 @@ function createDispatchNotifier(deps = {}) {
     }
     try {
       await controller.prompt({
-        requestId: randomUUID(),
+        requestId: receiptIdOf(sessionId, endTime),
         sessionId: dispatcher,
         mode: "queue",
         content: [{ type: "text", text: receiptText(record, sessionId, endTime, mark, turn, reason, lastText.text) }]
