@@ -122,7 +122,9 @@ describe('launch-options.json 本地启动配置', () => {
     expect(text).toContain('"deadlineMinutes": ""')
   })
 
-  test('首次生成模板：初值读宿主「新建会话」当前默认参数', async () => {
+  // preset 初值恒为 auto（2026-12-16 定）：模板不再抄宿主 agentPresets.defaultId，
+  // 宿主默认档改到运行时由 core.selectPreset 现读——模板抄一次就会变成旧值。
+  test('首次生成模板：初值读宿主「新建会话」当前默认参数（preset 恒为 auto）', async () => {
     const dir = await mkdtemp(join(caseRoot, 'host-defaults-'))
     const path = join(dir, LAUNCH_OPTIONS_FILE)
     const host = {
@@ -135,7 +137,7 @@ describe('launch-options.json 本地启动配置', () => {
       model: 'prov-a/grp/pool',
       effort: 'high',
       permission: 'workspace-write',
-      preset: 'ptc',
+      preset: 'auto',
       team_mode: true,
       deadlineMinutes: '',
     })
@@ -143,14 +145,14 @@ describe('launch-options.json 本地启动配置', () => {
     expect(text).toContain('"model": "prov-a/grp/pool"')
     expect(text).toContain('"effort": "high"')
     expect(text).toContain('"permission": "workspace-write"')
-    expect(text).toContain('"preset": "ptc"')
+    expect(text).toContain('"preset": "auto"')
     expect(text).toContain('"team_mode": true')
     // 生成后 JSON 即单一事实源：再读走文件，不再碰宿主（宿主此刻改默认也不回写）。
     expect(loadLaunchConfig({ env: envOf(path), host: undefined, log: () => {} })).toEqual({
       model: 'prov-a/grp/pool',
       effort: 'high',
       permission: 'workspace-write',
-      preset: 'ptc',
+      preset: 'auto',
       team_mode: true,
       deadlineMinutes: '',
     })
@@ -163,7 +165,7 @@ describe('launch-options.json 本地启动配置', () => {
     const text = await readFile(path, 'utf8')
     expect(text).toContain('"model": ""')
     expect(text).toContain('"permission": "danger-full-access"')
-    expect(text).toContain('"preset": "standard"')
+    expect(text).toContain('"preset": "auto"')
     expect(text).toContain('"team_mode": false')
   })
 

@@ -15,11 +15,19 @@ export type LaunchConfig = {
   deadlineMinutes: number | ''
 }
 
+// preset 字段的两个特殊值（不是宿主里真有的预设名）：
+//   auto（缺省）＝ 建会话时读宿主「新建会话」的默认预设（agentPresets.defaultId），读不到兜底 standard；
+//   default      ＝ 不传 preset，让宿主按自己的默认走（与 auto 的区别只在宿主没有默认时的落点）。
+// 其余写法＝档名，必须能在 agentPresets.list 里查到，否则整单失败（resolvePreset 的既有口径）。
+export const PRESET_DEFAULT_MARK = 'auto'
+export const PRESET_HOST_MARK = 'default'
+export const PRESET_SPECIAL_MARKS = [PRESET_DEFAULT_MARK, PRESET_HOST_MARK]
+
 export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   model: '',
   effort: '',
   permission: 'danger-full-access',
-  preset: 'standard',
+  preset: PRESET_DEFAULT_MARK,
   team_mode: false,
   deadlineMinutes: '',
 }
@@ -29,7 +37,7 @@ const CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG))
 // 首次生成模板用的「宿主当前默认参数」来源（全部可选、逐字段独立回落）。
 // 证据链见 design.md：agentDefaultModel.currentSelection（dsh-agent-default-model/src/index.ts:67-73）、
 // permissionPresets.defaultPreset / catalog（dsh-permission-presets/src/index.ts:323-324、288）、
-// agentPresets.defaultId（dsh-agent-preset-registry/src/index.ts:81-82）、
+// agentPresets.defaultId 不参与模板初值（preset 初值恒为 auto，运行时再解析宿主默认档）、
 // agentTeams.defaultEnabled（TeamService 运行时属性，config 默认 false）。
 export type HostDefaultsSource = {
   agentDefaultModel?: { currentSelection?: () => { provider: string; model: string; reasoningEffort?: string } }
@@ -66,10 +74,6 @@ export function hostInitialConfig(host: HostDefaultsSource | undefined): LaunchC
     if (typeof fromCatalog === 'string' && fromCatalog.trim()) initial.permission = fromCatalog.trim()
   } catch { /* 回落默认 */ }
   try {
-    const defaultId = host.agentPresets?.defaultId
-    if (typeof defaultId === 'string' && defaultId.trim()) initial.preset = defaultId.trim()
-  } catch { /* 回落默认 */ }
-  try {
     const team = (host.agentTeams as { defaultEnabled?: boolean } | undefined)?.defaultEnabled
     if (typeof team === 'boolean') initial.team_mode = team
   } catch { /* 回落默认 */ }
@@ -92,9 +96,13 @@ function renderTemplate(config: LaunchConfig): string {
 // model: 空串＝不钉模型，跟随宿主全局默认；要钉就写 "provider/model"。
 // effort: 空串＝跟随派活 Bot；模型未钉时该值不生效。
 // permission: 权限档，默认 danger-full-access。
-// preset: agent preset，默认 standard。
+// preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
+//         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+//
+// required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
+// 它跟着「这一单要什么工具」走，不写进本文件。
 ${body}
 `
 }

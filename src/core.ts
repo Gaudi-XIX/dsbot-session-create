@@ -26,7 +26,15 @@ import {
   type ReceiptClosePatch,
   type ReceiptEntry,
 } from './outbox'
-import { loadLaunchConfig, type LaunchConfig } from './config'
+import { PRESET_DEFAULT_MARK, PRESET_HOST_MARK, loadLaunchConfig, type LaunchConfig } from './config'
+import {
+  MCP_PREFIX,
+  SURFACE_MODULES,
+  declaredNamesOf,
+  loadPresetDocuments,
+  missingSurfaces,
+  parseRequired,
+} from './preset-surface'
 
 export const PROMPT_TIMEOUT_MS = 30_000
 // 读历史是一次本地分页查询，比投递更快，给 20 秒足够。
@@ -117,6 +125,12 @@ export type HostCtx = {
     list?: () => Promise<{ id?: string; broken?: unknown }[]>
     // 宿主「下一个新建会话」的默认 preset（dsh-agent-preset-registry/src/index.ts:81-82 公开 getter）。
     defaultId?: string
+    // 声明面：`readDocument(id)` 是 async，返回 `{ agentPreset, content, name?, description? }`，
+    // `content` 是该档子插件清单的 YAML 文本（asar 内 dsh-agent-preset-registry/lib/index.js:693-707）。
+    // `inspectCompositions(agentCtx?)` 吃的是**已建 agent 的 ctx**，只覆盖仍保留的组合代际
+    //（同文件 :638-648），读不到「这一档声明了什么」，故 requires 判定只用 readDocument。
+    readDocument?: (id: string) => unknown
+    inspectCompositions?: (agentCtx?: unknown) => unknown
   }
   commands?: {
     execute?: (agent: unknown, line: string, attachments: unknown[], signal: AbortSignal) => Promise<unknown>
@@ -249,6 +263,8 @@ export type CreateArgs = {
   folder?: string
   workspace?: string
   preset?: string
+  /** 这一单要求新会话具备哪些能力；只在建会话之前校验档位声明面，不写进会话 header。 */
+  requires?: string[]
   permission?: string
   model?: string
   effort?: string
@@ -258,6 +274,7 @@ export type CreateArgs = {
 }
 export type SessionOptions = {
   preset?: string
+  requires?: string[]
   permission?: string
   permissionOverriddenFrom?: string
   presetOverriddenFrom?: string
@@ -286,6 +303,8 @@ export type CreateResult = {
   placement: string
   renamed: boolean
   preset?: string
+  /** 一句话说清落在哪档、依据哪条（auto / default / 显式档名 / 配置档名 / agy 覆盖）。 */
+  presetNote?: string
   permission?: string
   permissionOverriddenFrom?: string
   presetOverriddenFrom?: string
@@ -402,6 +421,25 @@ function normalizeTeamMode(value: boolean | string | undefined): boolean | undef
   throw new SessionCreateError('config-invalid', `team_mode must be true or false; got ${String(value)}`)
 }
 
+// requires 是「这一单要求新会话具备哪些能力」的声明：只在建会话之前拿档位声明面核对，
+// 不写进会话 header、不进台账、不出现在结果里。形状错（不是字符串数组）按参数非法整单失败，
+// 不吞成空数组——否则「写错一项」会变成「什么都没要求」而悄悄放行。
+function normalizeRequires(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) {
+    throw new SessionCreateError('requires-invalid', `requires must be an array of strings; got ${shortOf(value)}. No Session was made.`)
+  }
+  const items: string[] = []
+  for (const raw of value) {
+    if (typeof raw !== 'string') {
+      throw new SessionCreateError('requires-invalid', `requires must contain only strings; got ${shortOf(raw)}. No Session was made.`)
+    }
+    const entry = raw.trim()
+    if (entry !== '') items.push(entry)
+  }
+  return items.length === 0 ? undefined : items
+}
+
 export function readOptions(args: CreateArgs): SessionOptions {
   const preset = args?.preset?.trim() || undefined
   const model = args?.model?.trim() || undefined
@@ -409,8 +447,10 @@ export function readOptions(args: CreateArgs): SessionOptions {
   const teamMode = normalizeTeamMode(args?.team_mode)
   const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes)
   const permission = args?.permission?.trim() || undefined
+  const requires = normalizeRequires(args?.requires)
   return {
     ...(preset === undefined ? {} : { preset }),
+    ...(requires === undefined ? {} : { requires }),
     ...(model === undefined ? {} : { model }),
     ...(permission === undefined ? {} : { permission }),
     ...(effort === undefined ? {} : { effort }),
@@ -421,7 +461,7 @@ export function readOptions(args: CreateArgs): SessionOptions {
 
 // 启动配置的默认值只补齐「行为已经存在的缺省」，不把它们写成调用方显式传过：
 // 否则 permissionNote / result.preset 的历史口径会变，台账里也会多出没设过的字段。
-function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): boolean {
+function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { permissionFromConfig: boolean; presetFromConfig: boolean } {
   if (options.model === undefined && config.model !== '') options.model = config.model
   if (options.effort === undefined && config.effort !== '') options.effort = config.effort
   let permissionFromConfig = false
@@ -429,12 +469,18 @@ function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): boole
     options.permission = config.permission
     permissionFromConfig = true
   }
-  if (options.preset === undefined && config.preset !== 'standard') options.preset = config.preset
+  // `auto` 是「不替你选档」：配置里是 auto 时不能把它当档名塞进 options（旧口径拿 'standard' 当哨兵，
+  // 于是 auto 一上线就会被送进 resolvePreset 变成 preset-unknown）。
+  let presetFromConfig = false
+  if (options.preset === undefined && config.preset !== PRESET_DEFAULT_MARK) {
+    options.preset = config.preset
+    presetFromConfig = true
+  }
   if (options.team_mode === undefined && config.team_mode) options.team_mode = true
   if (options.deadlineMinutes === undefined && config.deadlineMinutes !== '') {
     options.deadlineMinutes = config.deadlineMinutes
   }
-  return permissionFromConfig
+  return { permissionFromConfig, presetFromConfig }
 }
 
 // 受限档的最终守卫：mergeLaunchConfig 之后调用，工具显式参数与 launch-options.json 配置都过这一道。
@@ -464,7 +510,7 @@ async function guardAgyPreset(
   const provider = options.model !== undefined
     ? parseModelRef(options.model).provider
     : (await dispatcherModelRef(controller, dispatcherSessionId))?.provider
-  if (provider === 'agy' && options.preset !== undefined && options.preset !== 'standard') {
+  if (provider === 'agy' && options.preset !== undefined && options.preset !== 'standard' && options.preset !== PRESET_HOST_MARK) {
     return { presetInput: 'standard', overriddenFrom: options.preset }
   }
   return { presetInput: options.preset }
@@ -553,6 +599,104 @@ export async function resolvePreset(ctx: HostCtx, preset: string): Promise<strin
 // **白名单判定**：明确的 error 是失败，明确的 success 是成功，**其余一律按失败**。
 // 上一版写成「只有 error 才算失败、其余当没拒」，那会把「认不出的返回形状」当成设上了——
 // 与读台账那次「读不出来当没有」是同一类毛病。宁可多报一次错，不许少报一次没设上。
+// ---------------------------------------------------------------------------
+// 选档（2026-12-16 加）：参数/配置里的档位三义 + requires 的能力核对
+// ---------------------------------------------------------------------------
+
+/** 这一档是怎么定下来的。`tool`/`config` = 有人明确点了名；auto-* / host-default = 没人点名。 */
+export type PresetSource = 'tool' | 'config' | 'auto-host-default' | 'auto-fallback' | 'host-default'
+
+const PRESET_BASIS: Record<PresetSource, string> = {
+  tool: '本次调用显式传入',
+  config: 'launch-options.json 的 preset',
+  'auto-host-default': 'auto，取宿主当前默认档',
+  'auto-fallback': 'auto，宿主默认档未设置，兜底 standard',
+  'host-default': '未传 preset，宿主自决，落座 standard',
+}
+
+/** 结果里那句「落在哪档 + 依据哪条」；agy 覆盖时把原档与覆盖原因一并写进去。 */
+export function presetNoteOf(effectivePreset: string, source: PresetSource, overriddenFrom?: string): string {
+  const basis = PRESET_BASIS[source]
+  if (overriddenFrom !== undefined) {
+    return `agy 会话强制 standard（原档 ${overriddenFrom} 已覆盖；依据：${basis}）`
+  }
+  return `preset: ${effectivePreset}（依据：${basis}）`
+}
+
+function hostDefaultPresetOf(ctx: HostCtx): string | undefined {
+  try {
+    const value = ctx.agentPresets?.defaultId
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  } catch {
+    // 宿主 getter 抛错（例如注册表还没起来）按「没有默认档」办，走 auto-fallback。
+    return undefined
+  }
+}
+
+/**
+ * 把「参数 + 配置」落成一个具体档名，并记下依据：
+ * - 没写档（auto）→ 读宿主「下一个新建会话」的默认档；读不到兜底 standard；
+ * - 写 `default` → 不替你选，落 standard（create 必须带一个落座值，不能把 undefined 丢给宿主）；
+ * - 写档名 → 照常校验（未知/坏档整单失败），依据分工具参数与配置文件两条。
+ */
+export async function selectPreset(
+  ctx: HostCtx,
+  options: SessionOptions,
+  presetFromConfig: boolean,
+): Promise<{ effectivePreset: string; source: PresetSource }> {
+  if (options.preset === undefined) {
+    const hostDefault = hostDefaultPresetOf(ctx)
+    if (hostDefault === undefined) return { effectivePreset: 'standard', source: 'auto-fallback' }
+    // 宿主默认档同样过 resolvePreset：坏档/未知档不建会话，别让 auto 悄悄造出一个跑不起来的会话。
+    return { effectivePreset: await resolvePreset(ctx, hostDefault), source: 'auto-host-default' }
+  }
+  if (options.preset === PRESET_HOST_MARK) return { effectivePreset: 'standard', source: 'host-default' }
+  return { effectivePreset: await resolvePreset(ctx, options.preset), source: presetFromConfig ? 'config' : 'tool' }
+}
+
+/**
+ * requires 的能力核对：整单在建会话之前判完，缺一项、判不了都失败，不留空会话。
+ * 顺序：未知名先报（拼错比「宿主没给声明面」更该先看见）；再看声明面能不能读；
+ * 最后按该档声明的模块名逐项核。
+ */
+async function assertRequiredSurfaces(ctx: HostCtx, required: string[] | undefined, effectivePreset: string): Promise<void> {
+  if (required === undefined || required.length === 0) return
+  const labels = Object.keys(SURFACE_MODULES).join(', ')
+  // 条目形态的判定只有一处：preset-surface 的 parseRequired（能力标签 ∪ 工具名 ∪ `@包名` ∪ `mcp__*`）。
+  const { capabilities, unknown } = parseRequired(required)
+  if (unknown.length > 0) {
+    throw new SessionCreateError(
+      'requires-unknown',
+      `requires has entries this plugin cannot check: ${unknown.map(item => `"${item}"`).join(', ')}. Use a capability label (${labels}), a package name (@scope/pkg), or a DSH tool name. No Session was made.`,
+    )
+  }
+  const loaded = await loadPresetDocuments(ctx.agentPresets)
+  if (!loaded.readable) {
+    throw new SessionCreateError(
+      'preset-surface-unreadable',
+      `this harness does not expose agent preset declarations (agentPresets.readDocument / inspectCompositions are missing, or gave no plugin list), so \`requires\` cannot be checked for "${effectivePreset}". No Session was made.`,
+    )
+  }
+  const doc = loaded.documents.find(item => item.id === effectivePreset)
+  const declared = doc === undefined ? [] : declaredNamesOf(doc)
+  // hitsSurface 对 `mcp__*` 恒判缺失（MCP 工具不属任何档的声明面），这里不再另立一套判定。
+  const missing = missingSurfaces(capabilities, declared)
+  if (missing.length === 0) return
+  const names = missing.map(item => `"${item}"`).join(', ')
+  const declaredText = doc === undefined
+    ? 'the host gave no declaration for this preset'
+    : declared.length === 0
+      ? '(the declaration lists no plugin modules)'
+      : declared.join(', ')
+  const mcpText = missing.some(item => item.startsWith(MCP_PREFIX) || item === 'mcp')
+    ? ' An MCP tool is not part of a preset declaration (MCP servers are mounted at the profile level), so no preset can provide it: drop that entry from `requires`, or pick a preset that declares the capability you need.'
+    : ''
+  throw new SessionCreateError(
+    'preset-surface-missing',
+    `the agent preset "${effectivePreset}" cannot provide ${names}: ${declaredText}. Capability labels this plugin can check: ${labels}.${mcpText} No Session was made.`,
+  )
+}
+
 export function commandVerdict(outcome: unknown): { ok: true } | { ok: false; reason: string } {
   const result = (outcome as { result?: { kind?: unknown; text?: unknown } } | undefined)?.result
   const kind = result?.kind
@@ -778,24 +922,34 @@ export async function createSessionIn(
       agentTeams: ctx.agentTeams,
     },
   })
-  const permissionFromConfig = mergeLaunchConfig(options, launchConfig)
+  const merged = mergeLaunchConfig(options, launchConfig)
+  const permissionFromConfig = merged.permissionFromConfig
   // 受限档守卫落在合并之后：工具参数与配置文件给的都是同一个最终 permission，同一道闸。
   const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig)
   // 缺省档的判定要在建会话之前做完：它决定这一单到底用 auto 还是全权限，也决定要不要 approval 服务。
   const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote
   // preset 在建会话之前就要定好：它写进会话 header，会话一开跑就不能再换。
   // 名字错、预设坏了都在这拦下，不建会话（比建完再归档干净）。
-  // 请求的 preset 先照常校验：拼写错误与坏预设都最先拦下，报错次序与改动前一致
+  // 选档先跑：拼写错误与坏预设都最先拦下，报错次序与改动前一致
   //（preset 与 model 同时写错时仍报 preset-unknown，不让 agy 守门的模型读取抢到前面）。
-  const requestedPreset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset)
+  const chosen = await selectPreset(ctx, options, merged.presetFromConfig)
   // agy 守门要读派活人 provider（dispatcherModelRef），controller 的取值因此上移到这一节之前。
   const controller = ctx.sessionController as NonNullable<HostCtx['sessionController']>
   const presetGate = await guardAgyPreset(controller, options, targetDispatcherSessionId)
   if (presetGate.overriddenFrom !== undefined) options.presetOverriddenFrom = presetGate.overriddenFrom
+  // 落座值：显式档名/配置档名写该名；auto 时不写（沿用历史口径，台账里也不会多出没设过的字段）。
+  // agy 覆盖时重新校验一次 standard——与改动前一样，宿主没有 standard 就整单失败。
+  // 决定落座值时 auto 分两种情况：宿主给了默认档 → 那就是这一单的档，照实记；
+  // 宿主没有默认档 → 兜底 standard 只是「没设过」，结果里仍不写 preset（与改动前同口径）。
+  const autoLanded = chosen.source === 'auto-host-default'
   const preset = presetGate.overriddenFrom === undefined
-    ? requestedPreset
+    ? (options.preset === undefined && !autoLanded ? undefined : chosen.effectivePreset)
     : await resolvePreset(ctx, presetGate.presetInput ?? 'standard')
-  const effectivePreset = preset ?? 'standard'
+  const effectivePreset = preset ?? chosen.effectivePreset
+  const presetSource: PresetSource = presetGate.overriddenFrom === undefined ? chosen.source : 'tool'
+  const presetNote = presetNoteOf(effectivePreset, presetSource, presetGate.overriddenFrom)
+  // requires 的核对落在建会话之前：声明面缺失、不可读、缺项都整单失败，不留一个空会话。
+  await assertRequiredSurfaces(ctx, options.requires, effectivePreset)
   // 权限那一路缺服务也在建会话之前拦下：check 在 applyPermission 里也有，但那时会话已经建了，
   // 只能建完再归档，白留一个空会话。
   if (options.permission !== undefined && typeof ctx.commands?.execute !== 'function') {
@@ -1055,6 +1209,7 @@ export async function createSessionIn(
     placement: text,
     renamed,
     ...applied,
+    presetNote,
     ledgerPath,
     ...(permissionNote === undefined ? {} : { permissionNote }),
     ...(modelNote === undefined ? {} : { modelNote }),

@@ -160,11 +160,13 @@ import { homedir } from "node:os";
 import { dirname as dirname2, join as join2 } from "node:path";
 var LAUNCH_OPTIONS_ENV = "DSH_SESSION_CREATE_LAUNCH_OPTIONS";
 var LAUNCH_OPTIONS_FILE = "launch-options.json";
+var PRESET_DEFAULT_MARK = "auto";
+var PRESET_HOST_MARK = "default";
 var DEFAULT_LAUNCH_CONFIG = {
   model: "",
   effort: "",
   permission: "danger-full-access",
-  preset: "standard",
+  preset: PRESET_DEFAULT_MARK,
   team_mode: false,
   deadlineMinutes: ""
 };
@@ -190,11 +192,6 @@ function hostInitialConfig(host) {
       initial.permission = fromCatalog.trim();
   } catch {}
   try {
-    const defaultId = host.agentPresets?.defaultId;
-    if (typeof defaultId === "string" && defaultId.trim())
-      initial.preset = defaultId.trim();
-  } catch {}
-  try {
     const team = host.agentTeams?.defaultEnabled;
     if (typeof team === "boolean")
       initial.team_mode = team;
@@ -217,9 +214,13 @@ function renderTemplate(config) {
 // model: 空串＝不钉模型，跟随宿主全局默认；要钉就写 "provider/model"。
 // effort: 空串＝跟随派活 Bot；模型未钉时该值不生效。
 // permission: 权限档，默认 danger-full-access。
-// preset: agent preset，默认 standard。
+// preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
+//         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+//
+// required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
+// 它跟着「这一单要什么工具」走，不写进本文件。
 ${body}
 `;
 }
@@ -316,6 +317,180 @@ function loadLaunchConfig(options = {}) {
     throw invalid(`launch-options.json 不是合法 JSON: ${error.message}`);
   }
   return validateLaunchConfig(parsed);
+}
+
+// src/preset-surface.ts
+var SURFACE_MODULES = {
+  files: ["@deepseek-ai/dsh-tool-fs"],
+  edit: ["@deepseek-ai/dsh-tool-fs"],
+  write: ["@deepseek-ai/dsh-tool-fs"],
+  search: ["@deepseek-ai/dsh-tool-fs-search"],
+  bash: ["@deepseek-ai/dsh-tool-bash", "@deepseek-ai/dsh-tool-bash-persistent", "@deepseek-ai/dsh-tool-pwsh", "@deepseek-ai/dsh-tool-pwsh-persistent"],
+  subagent: ["@deepseek-ai/dsh-tool-subagent", "@deepseek-ai/dsh-tool-subagent-control"],
+  workflow: ["@deepseek-ai/dsh-tool-workflow", "@deepseek-ai/dsh-workflow-ptc"],
+  skill: ["@deepseek-ai/dsh-tool-skill", "@deepseek-ai/dsh-skill-filesystem"],
+  web: ["@deepseek-ai/dsh-tool-web"],
+  document: ["@deepseek-ai/dsh-tool-document"],
+  cordis: ["@deepseek-ai/dsh-tool-cordis", "@deepseek-ai/dsh-tool-registry-ptc"],
+  plugins: ["@deepseek-ai/dsh-plugin-manager/tools", "@deepseek-ai/dsh-plugin-market/tools"],
+  todo: ["@deepseek-ai/dsh-tool-todo"],
+  jobs: ["@deepseek-ai/dsh-tool-jobs"],
+  schedule: ["@deepseek-ai/dsh-tool-schedule"],
+  present: ["@deepseek-ai/dsh-tool-present"],
+  ask: ["@deepseek-ai/dsh-tool-ask-user"],
+  plan: ["@deepseek-ai/dsh-plan-mode", "@deepseek-ai/dsh-tool-registry-ptc"],
+  mcp: ["@deepseek-ai/dsh-mcp-client"]
+};
+var TOOL_MODULES = {
+  read: ["@deepseek-ai/dsh-tool-fs"],
+  write: ["@deepseek-ai/dsh-tool-fs"],
+  edit: ["@deepseek-ai/dsh-tool-fs"],
+  glob: ["@deepseek-ai/dsh-tool-fs-search"],
+  grep: ["@deepseek-ai/dsh-tool-fs-search"],
+  bash: ["@deepseek-ai/dsh-tool-bash", "@deepseek-ai/dsh-tool-bash-persistent", "@deepseek-ai/dsh-tool-pwsh", "@deepseek-ai/dsh-tool-pwsh-persistent"],
+  task: ["@deepseek-ai/dsh-tool-subagent"],
+  subagent: ["@deepseek-ai/dsh-tool-subagent"],
+  web_search: ["@deepseek-ai/dsh-tool-web"],
+  web_fetch: ["@deepseek-ai/dsh-tool-web"],
+  cordis_inspect: ["@deepseek-ai/dsh-tool-cordis"],
+  todo: ["@deepseek-ai/dsh-tool-todo"],
+  job_list: ["@deepseek-ai/dsh-tool-jobs"],
+  schedule_view: ["@deepseek-ai/dsh-tool-schedule"],
+  present: ["@deepseek-ai/dsh-tool-present"],
+  ask_user_question: ["@deepseek-ai/dsh-tool-ask-user"]
+};
+var MCP_PREFIX = "mcp__";
+function parseRequired(required) {
+  const capabilities = [];
+  const unknown = [];
+  for (const raw of required) {
+    const entry = raw.trim();
+    if (entry === "")
+      continue;
+    if (isKnownSurface(entry) || entry.startsWith("@") || entry.startsWith(MCP_PREFIX)) {
+      capabilities.push(entry);
+      continue;
+    }
+    unknown.push(entry);
+  }
+  return { capabilities, unknown };
+}
+function isKnownSurface(entry) {
+  return Object.prototype.hasOwnProperty.call(SURFACE_MODULES, entry) || Object.prototype.hasOwnProperty.call(TOOL_MODULES, entry);
+}
+function hitsSurface(entry, declaredNames) {
+  if (entry.startsWith(MCP_PREFIX))
+    return false;
+  const candidates = SURFACE_MODULES[entry] ?? TOOL_MODULES[entry];
+  if (candidates !== undefined)
+    return declaredNames.some((name) => candidates.includes(name));
+  return declaredNames.some((name) => name === entry || name.startsWith(`${entry}/`));
+}
+function missingSurfaces(required, declaredNames) {
+  return parseRequired(required).capabilities.filter((entry) => !hitsSurface(entry, declaredNames));
+}
+async function loadPresetDocuments(registry) {
+  const source = registry;
+  const listed = typeof source?.list === "function" ? await source.list() : undefined;
+  if (listed === undefined || !Array.isArray(listed))
+    return { documents: [], readable: false };
+  const documents = [];
+  for (const entry of listed) {
+    const id = typeof entry?.id === "string" ? entry.id : undefined;
+    if (id === undefined)
+      continue;
+    let raw;
+    try {
+      raw = typeof source?.readDocument === "function" ? await source.readDocument(id) : undefined;
+    } catch {
+      raw = undefined;
+    }
+    documents.push(toDocument(id, raw));
+  }
+  return { documents, readable: documents.some((doc) => doc.plugins !== undefined) };
+}
+function toDocument(id, raw) {
+  const record = raw;
+  const document = { id };
+  if (typeof record?.description === "string")
+    document.description = record.description;
+  if (typeof record?.builtin === "boolean")
+    document.builtin = record.builtin;
+  if (Array.isArray(record?.plugins)) {
+    document.plugins = record.plugins.map((item) => item).filter((item) => item !== undefined && item !== null).map((item) => ({ ...typeof item.id === "string" ? { id: item.id } : {}, ...typeof item.name === "string" ? { name: item.name } : {} }));
+    return document;
+  }
+  if (typeof record?.content === "string") {
+    const names = declaredModulesOfYaml(record.content);
+    if (names.length > 0)
+      document.plugins = names.map((name) => ({ name }));
+  }
+  return document;
+}
+function declaredModulesOfYaml(text) {
+  const lines = text.split(/\r?\n/);
+  let base = -1;
+  for (const line of lines) {
+    const m = /^([ \t]*)plugins:[ \t]*$/.exec(line);
+    if (m !== null) {
+      base = m[1].length;
+      break;
+    }
+  }
+  if (base < 0) {
+    for (const line of lines) {
+      if (line.trim() === "" || /^[ \t]*#/.test(line))
+        continue;
+      const m = /^([ \t]*)- /.exec(line);
+      if (m !== null) {
+        base = m[1].length;
+        break;
+      }
+    }
+  }
+  if (base < 0)
+    return [];
+  const names = [];
+  let opened = false;
+  let current = {};
+  const flush = () => {
+    if (opened) {
+      const name = current.name ?? current.id;
+      if (name !== undefined && name !== "" && !names.includes(name))
+        names.push(name);
+    }
+    opened = false;
+    current = {};
+  };
+  for (const line of lines) {
+    if (line.trim() === "" || /^[ \t]*#/.test(line))
+      continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent <= base) {
+      flush();
+      continue;
+    }
+    const trimmed = line.trimStart();
+    if (/^-[ \t]+/.test(trimmed))
+      flush();
+    const body = trimmed.replace(/^-[ \t]*/, "");
+    const nameMatch = /^name:[ \t]*'?([^'\n]+?)'?[ \t]*$/.exec(body);
+    if (nameMatch !== null) {
+      current.name = nameMatch[1];
+      opened = true;
+      continue;
+    }
+    const idMatch = /^id:[ \t]*'?([^'\n]+?)'?[ \t]*$/.exec(body);
+    if (idMatch !== null) {
+      current.id = idMatch[1];
+      opened = true;
+    }
+  }
+  flush();
+  return names;
+}
+function declaredNamesOf(doc) {
+  return (doc.plugins ?? []).map((plugin) => plugin.name ?? plugin.id ?? "").filter((name) => name !== "");
 }
 
 // src/core.ts
@@ -476,6 +651,23 @@ function normalizeTeamMode(value) {
   }
   throw new SessionCreateError("config-invalid", `team_mode must be true or false; got ${String(value)}`);
 }
+function normalizeRequires(value) {
+  if (value === undefined || value === null)
+    return;
+  if (!Array.isArray(value)) {
+    throw new SessionCreateError("requires-invalid", `requires must be an array of strings; got ${shortOf(value)}. No Session was made.`);
+  }
+  const items = [];
+  for (const raw of value) {
+    if (typeof raw !== "string") {
+      throw new SessionCreateError("requires-invalid", `requires must contain only strings; got ${shortOf(raw)}. No Session was made.`);
+    }
+    const entry = raw.trim();
+    if (entry !== "")
+      items.push(entry);
+  }
+  return items.length === 0 ? undefined : items;
+}
 function readOptions(args) {
   const preset = args?.preset?.trim() || undefined;
   const model = args?.model?.trim() || undefined;
@@ -483,8 +675,10 @@ function readOptions(args) {
   const teamMode = normalizeTeamMode(args?.team_mode);
   const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes);
   const permission = args?.permission?.trim() || undefined;
+  const requires = normalizeRequires(args?.requires);
   return {
     ...preset === undefined ? {} : { preset },
+    ...requires === undefined ? {} : { requires },
     ...model === undefined ? {} : { model },
     ...permission === undefined ? {} : { permission },
     ...effort === undefined ? {} : { effort },
@@ -502,14 +696,17 @@ function mergeLaunchConfig(options, config) {
     options.permission = config.permission;
     permissionFromConfig = true;
   }
-  if (options.preset === undefined && config.preset !== "standard")
+  let presetFromConfig = false;
+  if (options.preset === undefined && config.preset !== PRESET_DEFAULT_MARK) {
     options.preset = config.preset;
+    presetFromConfig = true;
+  }
   if (options.team_mode === undefined && config.team_mode)
     options.team_mode = true;
   if (options.deadlineMinutes === undefined && config.deadlineMinutes !== "") {
     options.deadlineMinutes = config.deadlineMinutes;
   }
-  return permissionFromConfig;
+  return { permissionFromConfig, presetFromConfig };
 }
 function guardRestrictivePermission(options, fromConfig) {
   const requested = options.permission;
@@ -525,7 +722,7 @@ function guardRestrictivePermission(options, fromConfig) {
 }
 async function guardAgyPreset(controller, options, dispatcherSessionId) {
   const provider = options.model !== undefined ? parseModelRef(options.model).provider : (await dispatcherModelRef(controller, dispatcherSessionId))?.provider;
-  if (provider === "agy" && options.preset !== undefined && options.preset !== "standard") {
+  if (provider === "agy" && options.preset !== undefined && options.preset !== "standard" && options.preset !== PRESET_HOST_MARK) {
     return { presetInput: "standard", overriddenFrom: options.preset };
   }
   return { presetInput: options.preset };
@@ -596,6 +793,61 @@ async function resolvePreset(ctx, preset) {
     throw new SessionCreateError("preset-broken", `the agent preset "${preset}" is broken on this harness (${shortOf(found.broken)}); available: ${available}. No Session was made.`);
   }
   return preset;
+}
+var PRESET_BASIS = {
+  tool: "本次调用显式传入",
+  config: "launch-options.json 的 preset",
+  "auto-host-default": "auto，取宿主当前默认档",
+  "auto-fallback": "auto，宿主默认档未设置，兜底 standard",
+  "host-default": "未传 preset，宿主自决，落座 standard"
+};
+function presetNoteOf(effectivePreset, source, overriddenFrom) {
+  const basis = PRESET_BASIS[source];
+  if (overriddenFrom !== undefined) {
+    return `agy 会话强制 standard（原档 ${overriddenFrom} 已覆盖；依据：${basis}）`;
+  }
+  return `preset: ${effectivePreset}（依据：${basis}）`;
+}
+function hostDefaultPresetOf(ctx) {
+  try {
+    const value = ctx.agentPresets?.defaultId;
+    return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+  } catch {
+    return;
+  }
+}
+async function selectPreset(ctx, options, presetFromConfig) {
+  if (options.preset === undefined) {
+    const hostDefault = hostDefaultPresetOf(ctx);
+    if (hostDefault === undefined)
+      return { effectivePreset: "standard", source: "auto-fallback" };
+    return { effectivePreset: await resolvePreset(ctx, hostDefault), source: "auto-host-default" };
+  }
+  if (options.preset === PRESET_HOST_MARK)
+    return { effectivePreset: "standard", source: "host-default" };
+  return { effectivePreset: await resolvePreset(ctx, options.preset), source: presetFromConfig ? "config" : "tool" };
+}
+async function assertRequiredSurfaces(ctx, required, effectivePreset) {
+  if (required === undefined || required.length === 0)
+    return;
+  const labels = Object.keys(SURFACE_MODULES).join(", ");
+  const { capabilities, unknown } = parseRequired(required);
+  if (unknown.length > 0) {
+    throw new SessionCreateError("requires-unknown", `requires has entries this plugin cannot check: ${unknown.map((item) => `"${item}"`).join(", ")}. Use a capability label (${labels}), a package name (@scope/pkg), or a DSH tool name. No Session was made.`);
+  }
+  const loaded = await loadPresetDocuments(ctx.agentPresets);
+  if (!loaded.readable) {
+    throw new SessionCreateError("preset-surface-unreadable", `this harness does not expose agent preset declarations (agentPresets.readDocument / inspectCompositions are missing, or gave no plugin list), so \`requires\` cannot be checked for "${effectivePreset}". No Session was made.`);
+  }
+  const doc = loaded.documents.find((item) => item.id === effectivePreset);
+  const declared = doc === undefined ? [] : declaredNamesOf(doc);
+  const missing = missingSurfaces(capabilities, declared);
+  if (missing.length === 0)
+    return;
+  const names = missing.map((item) => `"${item}"`).join(", ");
+  const declaredText = doc === undefined ? "the host gave no declaration for this preset" : declared.length === 0 ? "(the declaration lists no plugin modules)" : declared.join(", ");
+  const mcpText = missing.some((item) => item.startsWith(MCP_PREFIX) || item === "mcp") ? " An MCP tool is not part of a preset declaration (MCP servers are mounted at the profile level), so no preset can provide it: drop that entry from `requires`, or pick a preset that declares the capability you need." : "";
+  throw new SessionCreateError("preset-surface-missing", `the agent preset "${effectivePreset}" cannot provide ${names}: ${declaredText}. Capability labels this plugin can check: ${labels}.${mcpText} No Session was made.`);
 }
 function commandVerdict(outcome) {
   const result = outcome?.result;
@@ -734,16 +986,21 @@ async function createSessionIn(ctx, args, opts = {}) {
       agentTeams: ctx.agentTeams
     }
   });
-  const permissionFromConfig = mergeLaunchConfig(options, launchConfig);
+  const merged = mergeLaunchConfig(options, launchConfig);
+  const permissionFromConfig = merged.permissionFromConfig;
   const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig);
   const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote;
-  const requestedPreset = options.preset === undefined ? undefined : await resolvePreset(ctx, options.preset);
+  const chosen = await selectPreset(ctx, options, merged.presetFromConfig);
   const controller = ctx.sessionController;
   const presetGate = await guardAgyPreset(controller, options, targetDispatcherSessionId);
   if (presetGate.overriddenFrom !== undefined)
     options.presetOverriddenFrom = presetGate.overriddenFrom;
-  const preset = presetGate.overriddenFrom === undefined ? requestedPreset : await resolvePreset(ctx, presetGate.presetInput ?? "standard");
-  const effectivePreset = preset ?? "standard";
+  const autoLanded = chosen.source === "auto-host-default";
+  const preset = presetGate.overriddenFrom === undefined ? options.preset === undefined && !autoLanded ? undefined : chosen.effectivePreset : await resolvePreset(ctx, presetGate.presetInput ?? "standard");
+  const effectivePreset = preset ?? chosen.effectivePreset;
+  const presetSource = presetGate.overriddenFrom === undefined ? chosen.source : "tool";
+  const presetNote = presetNoteOf(effectivePreset, presetSource, presetGate.overriddenFrom);
+  await assertRequiredSurfaces(ctx, options.requires, effectivePreset);
   if (options.permission !== undefined && typeof ctx.commands?.execute !== "function") {
     throw new SessionCreateError("host-missing", "this harness has no commands.execute, so `permission` could not be applied. No Session was made.");
   }
@@ -941,6 +1198,7 @@ async function createSessionIn(ctx, args, opts = {}) {
     placement: text,
     renamed,
     ...applied,
+    presetNote,
     ledgerPath,
     ...permissionNote === undefined ? {} : { permissionNote },
     ...modelNote === undefined ? {} : { modelNote },
@@ -2414,6 +2672,392 @@ function installAutoResume(ctx, opts = {}) {
   attempt(0);
 }
 
+// src/panel.ts
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { dirname as dirname5, join as join5 } from "node:path";
+var PANEL_ROUTE = "/session-create/launch-options";
+var PANEL_PAGE_ROUTE = "/session-create/panel";
+var FALLBACK_PRESET_IDS = ["standard", "cordis", "chat", "ptc", "minimal"];
+var BODY_LIMIT_BYTES = 64 * 1024;
+function serviceOf(host, name) {
+  try {
+    const get = host.get;
+    return typeof get === "function" ? get.call(host, name) : undefined;
+  } catch {
+    return;
+  }
+}
+function hostSourceOf(host) {
+  return {
+    agentDefaultModel: serviceOf(host, "agentDefaultModel"),
+    permissionPresets: serviceOf(host, "permissionPresets"),
+    agentTeams: serviceOf(host, "agentTeams")
+  };
+}
+function launchOptionsPath(env, home) {
+  const override = env[LAUNCH_OPTIONS_ENV]?.trim();
+  if (override)
+    return override;
+  return join5(sessionCreateDir(env, home), LAUNCH_OPTIONS_FILE);
+}
+function toPresetOption(raw) {
+  const record = raw;
+  if (typeof record?.id !== "string" || record.id.trim() === "")
+    return;
+  const option = { id: record.id.trim() };
+  if (typeof record.name === "string" && record.name.trim() !== "")
+    option.name = record.name;
+  if (typeof record.description === "string" && record.description.trim() !== "")
+    option.description = record.description;
+  if (typeof record.broken === "boolean")
+    option.broken = record.broken;
+  return option;
+}
+async function listPresets(host) {
+  try {
+    const registry = serviceOf(host, "agentPresets");
+    const listed = typeof registry?.list === "function" ? await registry.list() : undefined;
+    if (Array.isArray(listed)) {
+      const presets = listed.map(toPresetOption).filter((option) => option !== undefined);
+      if (presets.length > 0)
+        return { presets, source: "host" };
+    }
+  } catch {}
+  return { presets: FALLBACK_PRESET_IDS.map((id) => ({ id })), source: "fallback" };
+}
+async function readSnapshot(host) {
+  const env = process.env;
+  const home = homedir4();
+  const defaults = hostSourceOf(host);
+  const current = loadLaunchConfig({ env, home, host: defaults });
+  const { presets, source } = await listPresets(host);
+  return { current, template: hostInitialConfig(defaults), presets, source };
+}
+function sendJson(res, status, body) {
+  const text = `${JSON.stringify(body, null, 2)}
+`;
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(text);
+}
+function sendHtml(res, status, html) {
+  res.statusCode = status;
+  res.setHeader("content-type", "text/html; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(html);
+}
+function statusOf(error) {
+  if (error instanceof SessionCreateError) {
+    if (error.code === "config-invalid" || error.code === "preset-invalid")
+      return 400;
+    return 500;
+  }
+  return 500;
+}
+function reasonOf3(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled)
+        return;
+      settled = true;
+      reject(error);
+    };
+    req.on("data", (chunk) => {
+      if (settled)
+        return;
+      const text = typeof chunk === "string" ? chunk : String(chunk ?? "");
+      size += Buffer.byteLength(text, "utf8");
+      if (size > BODY_LIMIT_BYTES) {
+        fail(new SessionCreateError("body-too-large", `请求体超过 ${BODY_LIMIT_BYTES} 字节上限`));
+        return;
+      }
+      chunks.push(text);
+    });
+    req.on("end", () => {
+      if (settled)
+        return;
+      settled = true;
+      resolve(chunks.join(""));
+    });
+    req.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
+  });
+}
+function asPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
+}
+function rewritePreset(text, value) {
+  const lines = text.split(/\r?\n/);
+  const target = /^(\s*"preset"\s*:\s*)"[^"\r\n]*"(.*)$/;
+  const hits = [];
+  for (let index = 0;index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trimStart().startsWith("//"))
+      continue;
+    if (target.test(line))
+      hits.push(index);
+  }
+  if (hits.length === 1) {
+    const index = hits[0];
+    const line = lines[index];
+    lines[index] = line.replace(target, (_match, head, tail) => `${head}${JSON.stringify(value)}${tail}`);
+    return lines.join(`
+`);
+  }
+  const stripped = lines.filter((line) => !line.trimStart().startsWith("//")).join(`
+`);
+  const parsed = asPlainObject(JSON.parse(stripped));
+  if (parsed === undefined)
+    throw new SessionCreateError("config-invalid", "launch-options.json: 顶层必须是对象");
+  parsed.preset = value;
+  return `${JSON.stringify(parsed, null, 2)}
+`;
+}
+function writeAtomic(path, text) {
+  mkdirSync2(dirname5(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync2(tmp, text, "utf8");
+  try {
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw error;
+  }
+}
+function writePreset(host, value, allowed) {
+  if (!allowed.has(value)) {
+    throw new SessionCreateError("preset-invalid", `未知的 preset：${JSON.stringify(value)}；可用值：${[...allowed].join(", ")}`);
+  }
+  const env = process.env;
+  const home = homedir4();
+  const defaults = hostSourceOf(host);
+  const path = launchOptionsPath(env, home);
+  const before = loadLaunchConfig({ env, home, host: defaults });
+  const next = rewritePreset(readFileSync2(path, "utf8"), value);
+  writeAtomic(path, next);
+  const after = loadLaunchConfig({ env, home, host: defaults });
+  const expected = { ...before, preset: value };
+  if (JSON.stringify(after) !== JSON.stringify(expected)) {
+    throw new SessionCreateError("write-verify-failed", "写入后回读的配置与预期不一致；文件已原子替换，请检查 launch-options.json");
+  }
+  return after;
+}
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function renderOptions(snapshot) {
+  const selected = snapshot.current.preset;
+  const rows = [];
+  const specials = [
+    {
+      id: PRESET_DEFAULT_MARK,
+      title: "按任务自动判定（auto，缺省）",
+      note: "不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。"
+    },
+    {
+      id: PRESET_HOST_MARK,
+      title: "不跟随宿主默认（default）",
+      note: "不读宿主默认档，直接按 standard 落座（与显式写 standard 等价，仅在回执里记成 default）。"
+    }
+  ];
+  for (const special of specials) {
+    rows.push(renderRow(special.id, special.title, special.note, selected));
+  }
+  for (const preset of snapshot.presets) {
+    if (preset.id === PRESET_DEFAULT_MARK || preset.id === PRESET_HOST_MARK)
+      continue;
+    const note = preset.description ?? (preset.broken === true ? "（宿主标记该档已损坏）" : "");
+    const title = preset.name !== undefined && preset.name !== preset.id ? `${preset.id} — ${preset.name}` : preset.id;
+    rows.push(renderRow(preset.id, title, note, selected));
+  }
+  return rows.join(`
+`);
+}
+function renderRow(id, title, note, selected) {
+  const checked = id === selected ? " checked" : "";
+  const noteHtml = note === "" ? "" : `<span class="note">${escapeHtml(note)}</span>`;
+  return `<label class="row"><input type="radio" name="preset" value="${escapeHtml(id)}"${checked}><span class="id">${escapeHtml(title)}</span>${noteHtml}</label>`;
+}
+function renderPage(snapshot) {
+  const sourceNote = snapshot.source === "host" ? "档 id 取自宿主预设注册表。" : "宿主预设注册表读不到，档 id 用随包五档兜底。";
+  return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>派工会话默认 preset</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; max-width: 720px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.hint { margin: 0 0 20px; opacity: .72; }
+  form { display: block; }
+  label.row { display: block; padding: 10px 12px; border: 1px solid rgba(127,127,127,.35); border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+  label.row:hover { border-color: rgba(90,140,255,.8); }
+  label.row input { margin-right: 8px; }
+  label.row .id { font-weight: 600; }
+  label.row .note { display: block; margin: 4px 0 0 24px; opacity: .72; font-size: 13px; }
+  button { margin-top: 14px; padding: 8px 18px; font: inherit; border-radius: 8px; border: 1px solid rgba(127,127,127,.5); cursor: pointer; }
+  #status { margin-top: 12px; min-height: 22px; }
+  .meta { margin-top: 22px; padding-top: 14px; border-top: 1px solid rgba(127,127,127,.3); opacity: .72; font-size: 13px; }
+</style>
+<h1>派工会话的默认 preset</h1>
+<p class="hint">当前默认档：<code>${escapeHtml(snapshot.current.preset)}</code>。保存只改 <code>launch-options.json</code> 的 preset 一个字段，其余字段与注释原样保留。</p>
+<form id="f" method="post" action="${PANEL_ROUTE}">
+${renderOptions(snapshot)}
+<button type="submit">保存</button>
+<div id="status" role="status" aria-live="polite"></div>
+</form>
+<div class="meta">${escapeHtml(sourceNote)}一单里显式传 preset 仍以该单为准；这里是「没显式指定时的默认」。</div>
+<script>
+(function () {
+  var form = document.getElementById('f');
+  var status = document.getElementById('status');
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var chosen = form.querySelector('input[name="preset"]:checked');
+    if (!chosen) { status.textContent = '先选一个档。'; return; }
+    status.textContent = '保存中…';
+    fetch(form.getAttribute('action'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ preset: chosen.value })
+    }).then(function (response) {
+      return response.json().then(function (data) { return { ok: response.ok, data: data }; });
+    }).then(function (result) {
+      if (!result.ok) { status.textContent = '保存失败：' + String((result.data && result.data.error) || '未知原因'); return; }
+      status.textContent = '已保存，当前默认档：' + result.data.current.preset;
+    }).catch(function (error) {
+      status.textContent = '保存失败：' + String((error && error.message) || error);
+    });
+  });
+})();
+</script>
+</html>
+`;
+}
+async function handleRead(host, res) {
+  sendJson(res, 200, await readSnapshot(host));
+}
+async function handleWrite(host, req, res) {
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch (error) {
+    if (error instanceof SessionCreateError && error.code === "body-too-large") {
+      sendJson(res, 413, { error: error.message });
+      return;
+    }
+    sendJson(res, 400, { error: `读取请求体失败: ${reasonOf3(error)}` });
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    sendJson(res, 400, { error: `请求体不是合法 JSON: ${reasonOf3(error)}` });
+    return;
+  }
+  const body = asPlainObject(parsed);
+  if (body === undefined) {
+    sendJson(res, 400, { error: "请求体必须是 JSON 对象" });
+    return;
+  }
+  const extra = Object.keys(body).filter((key) => key !== "preset");
+  if (extra.length > 0) {
+    sendJson(res, 400, { error: `只接受 preset 一个字段，多了：${extra.join(", ")}` });
+    return;
+  }
+  const preset = body.preset;
+  if (typeof preset !== "string" || preset.trim() === "") {
+    sendJson(res, 400, { error: "preset 必须是非空字符串" });
+    return;
+  }
+  const value = preset.trim();
+  const { presets } = await listPresets(host);
+  const allowed = new Set([PRESET_DEFAULT_MARK, PRESET_HOST_MARK, ...presets.map((option) => option.id)]);
+  try {
+    const current = writePreset(host, value, allowed);
+    const after = await listPresets(host);
+    sendJson(res, 200, {
+      current,
+      presets: after.presets,
+      source: after.source
+    });
+  } catch (error) {
+    sendJson(res, statusOf(error), { error: reasonOf3(error) });
+  }
+}
+async function handlePage(host, res) {
+  sendHtml(res, 200, renderPage(await readSnapshot(host)));
+}
+function installPanel(ctx) {
+  const host = ctx ?? {};
+  const inject = host.inject;
+  if (typeof inject !== "function")
+    return;
+  try {
+    inject.call(host, ["webServer"], (inner) => {
+      const webServer = inner?.webServer;
+      if (webServer === undefined || typeof webServer.register !== "function")
+        return;
+      const routes = [
+        {
+          kind: "exact",
+          path: PANEL_ROUTE,
+          handler: async (req, res) => {
+            try {
+              const method = (req.method ?? "GET").toUpperCase();
+              if (method === "GET") {
+                await handleRead(host, res);
+                return;
+              }
+              if (method === "POST") {
+                await handleWrite(host, req, res);
+                return;
+              }
+              res.setHeader("allow", "GET, POST");
+              sendJson(res, 405, { error: `不支持的方法 ${method}` });
+            } catch (error) {
+              sendJson(res, statusOf(error), { error: reasonOf3(error) });
+            }
+          }
+        },
+        {
+          kind: "exact",
+          path: PANEL_PAGE_ROUTE,
+          handler: async (req, res) => {
+            try {
+              const method = (req.method ?? "GET").toUpperCase();
+              if (method !== "GET") {
+                res.setHeader("allow", "GET");
+                sendJson(res, 405, { error: `不支持的方法 ${method}` });
+                return;
+              }
+              await handlePage(host, res);
+            } catch (error) {
+              sendJson(res, statusOf(error), { error: reasonOf3(error) });
+            }
+          }
+        }
+      ];
+      for (const route of routes) {
+        try {
+          webServer.register?.({ ...route, auth: "anonymous" });
+        } catch {}
+      }
+    });
+  } catch {}
+}
+
 // src/index.ts
 var name = "session-create";
 var inject = ["tools"];
@@ -2433,6 +3077,7 @@ var CREATE_DESCRIPTION = [
   "The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this."
 ].join(" ") + `
 ` + [
+  "选档判据（唯一一条）：这张卡要不要动 DSH 本身——插件 / 宿主 / preset / 技能正文 / 客户端——要 → `cordis`；不要 → `standard`。",
   "派会话前先自问三句：",
   "① 要落盘还是回传？落盘就在 prompt 里写死输出路径，只回摘要+路径。",
   "② 只有 Main Bot 能派吗？（值不值得做／范围多大／谁收口提交——三条不全就别派，交清单给 Main Bot）",
@@ -2519,7 +3164,8 @@ function apply(ctx) {
       prompt: { type: "string", required: true, description: "The message delivered into the new Session." },
       workspace: { type: "string", description: "A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both." },
       folder: { type: "string", description: "Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both." },
-      preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `cordis`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default, unless `launch-options.json` has a non-empty `preset`." },
+      preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created. Three kinds of value: `auto` = do not pick one — use the host's current default preset, falling back to `standard` when the host reports none; `default` = do not pick one and do not read the host default — the Session lands on `standard`; any preset name (`standard`, `minimal`, `ptc`, or one this deployment declares) is checked against the host, and an unknown or broken name is refused with the list of names it has. Omit it and `launch-options.json` decides (`auto` there means the same as omitting). The result carries `presetNote`: one line stating which preset it landed on and why." },
+      requires: { type: "array", items: { type: "string" }, description: "Capabilities this card needs from the preset's declared plugins, checked before any Session is created. Three entry forms: a capability label (files / edit / write / search / bash / subagent / workflow / skill / document / cordis / plugins / web / todo / jobs / schedule / present / ask / plan), a package name (`@scope/pkg`, any declared module of that package counts), or a tool name (`read`, `bash`, `cordis_inspect`, `mcp__context7__query-docs`). Missing one entry fails the whole dispatch: no Session is made. MCP tools are mounted at the profile level, not by any preset, so an `mcp__*` entry always fails." },
       permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. `read-only` and `workspace-write` are currently overridden to `danger-full-access` whether they come from this argument or from `launch-options.json`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },
       model: { type: "string", description: "Model for the new Session, written `provider/model`. Omit it and the Session follows the host's global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made." },
       effort: { type: "string", description: "Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session's own effort is passed through, unless `launch-options.json` has a non-empty `effort`." },
@@ -2544,6 +3190,7 @@ function apply(ctx) {
         const overrideNote = result.permissionOverriddenFrom === undefined ? "" : `NOTE: permission "${result.permissionOverriddenFrom}" was overridden to "${result.permission}"; restrictive permissions are switched off in this plugin so a dispatched Session cannot stall on an approval. Set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one.`;
         const permissionNote = result.permissionNote === undefined ? "" : `NOTE: ${result.permissionNote}`;
         const modelNote = result.modelNote === undefined ? "" : `NOTE: ${result.modelNote}`;
+        const presetNote = result.presetNote === undefined ? "" : `- ${result.presetNote}`;
         const deadlineNote = result.deadlineNote === undefined ? "" : `NOTE: ${result.deadlineNote}`;
         return [
           `Started a new Session in ${result.placement}.`,
@@ -2553,6 +3200,7 @@ function apply(ctx) {
           ...overrideNote === "" ? [] : [overrideNote],
           ...permissionNote === "" ? [] : [permissionNote],
           ...modelNote === "" ? [] : [modelNote],
+          ...presetNote === "" ? [] : [presetNote],
           ...returnToNote === "" ? [] : [returnToNote],
           "The prompt is queued in the Session.",
           ledgerNote,
@@ -2643,6 +3291,7 @@ function apply(ctx) {
       }
     }
   }));
+  installPanel(ctx);
   installDispatchNotify(ctx);
   installAutoResume(ctx);
 }

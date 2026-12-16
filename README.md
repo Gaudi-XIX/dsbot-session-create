@@ -9,7 +9,7 @@
 - **`read_session_transcript`** —— 按会话 id 把它说过的话和当前状态读回来。
 - **`list_dispatched_sessions`** —— 看这个插件派过哪些会话、各自此刻什么状态。
 
-它是一个 DSH 插件（dsh-plugin），宿主半边，没有界面。
+它是一个 DSH 插件（dsh-plugin），宿主半边，没有客户端 bundle；只在宿主装了 `webServer` 时附带一个浏览器里打开的设置面板（改 `launch-options.json` 的 `preset` 默认值，见「设置面板」）。
 
 三条与普通「开个会话」不同的硬规则，先看这里：
 
@@ -28,7 +28,7 @@ DS Bot 的 Chief 能把活派给别的 Bot（`message_bot`），但派不进「�
 ## 工具
 
 ```
-create_session(title, prompt, workspace? | folder?, preset?, permission?, model?, effort?, team_mode?, deadlineMinutes?)
+create_session(title, prompt, workspace? | folder?, preset?, requires?, permission?, model?, effort?, team_mode?, deadlineMinutes?)
 session_message(sessionId, message)
 read_session_transcript(sessionId, last?)
 list_dispatched_sessions(limit?, all?)
@@ -44,7 +44,8 @@ list_dispatched_sessions(limit?, all?)
 | `prompt` | 是 | 投进新会话的那段话（排队投放，`mode: 'queue'`） |
 | `workspace` | 二选一 | 工作区 id，或它的完整文件夹路径 |
 | `folder` | 二选一 | 任意一个存在的文件夹的完整路径 |
-| `preset` | 否 | agent 预设（`standard` / `minimal` / `ptc` / `cordis`），不传时兜底 `standard`（除非 `launch-options.json` 的 `preset` 非空，`src/core.ts:745`）；建会话时写进 header，开跑后不能换；名字错就整单不建 |
+| `preset` | 否 | agent 预设，三种写法见下面「agent 预设」：`auto`（缺省）＝先读宿主当前默认档、读不到兜底 `standard`；`default`＝不读宿主默认档、直接按 `standard` 建；其余＝档名（`standard` / `minimal` / `ptc` / `cordis`，宿主认的都行）。建会话时写进 header，开跑后不能换；名字宿主不认、或该档缺 `requires` 里的能力，都整单不建（除非 `launch-options.json` 的 `preset` 非空，那时以配置为准，三义不变） |
+| `requires` | 否 | 这一单必须有的能力面，数组：能力标签（`files` / `edit` / `write` / `search` / `bash` / `subagent` / `workflow` / `skill` / `web` / `document` / `cordis` / `plugins`）、包名（`@deepseek-ai/dsh-tool-fs` 这类），或该档声明里出现的名字。建会话**之前**拿目标档的声明清单比对，缺任何一项就整单失败、不建会话，报错列出缺什么、该档有什么；只对单次派单生效，不写进 `launch-options.json`。MCP 工具名（`mcp__server__tool` 形态）与 `mcp` 标签不要写进来——MCP 挂在 profile 层、不进任何内置档的声明，写了必然判缺失 |
 | `permission` | 否 | 权限档，见下面「权限档」（除非 `launch-options.json` 的 `permission` 非空） |
 | `model` | 否 | 写成 `provider/model`；不写就跟随宿主全局默认（不调 `selectModel`，也不会把默认钉成付费模型）（除非 `launch-options.json` 的 `model` 非空） |
 | `effort` | 否 | 推理档位；只在 `model` 也显式给出时随 `selectModel` 一起透传（`reasoningEffort`），不传则沿用派活会话自己的档位；不钉模型时此参数不起作用（除非 `launch-options.json` 的 `effort` 非空） |
@@ -68,6 +69,30 @@ list_dispatched_sessions(limit?, all?)
 - **推理档位（effort / `reasoningEffort`）**：只在显式钉模型时才相关——`effort` 参数给了就用它；没给则透传**派活会话自己**的档位（从 requestHeader 读，与 `dispatcherModelRef` 同源）。不钉模型时 effort 不会被送进任何调用，避免把宿主默认悄悄改成某个具体档位。（除非 `launch-options.json` 的 `effort` 非空 —— 那时用配置里的档位。）
 - **显式钉死失败容错**：建会话后若 selectModel 失败不阻断投提示词，在回显中携带 modelNote 提示说明。
 
+#### agent 预设与能力面（`requires`）
+
+档位不再是从配置里读死再原样下发，判据只有一条：**这张卡要不要动 DSH 本身**（插件、宿主、preset、技能正文、客户端）——要 → `cordis`；不要 → `standard`。判据写在 `create_session` 的工具描述里，由派单方读卡执行；插件看不到卡面，所以不做自动判定，「按任务自动判定」＝ `auto` ＝不预设固定档。
+
+`preset` 三种写法（`launch-options.json` 的 `preset` 同义）：
+
+| 写法 | 建会话时下发什么 |
+| --- | --- |
+| `auto`（缺省） | 先读宿主「新建会话」的当前默认档，读不到才兜底 `standard` |
+| `default` | 不读宿主默认档，直接按 `standard` 建——「你没指定档，插件不替你挑，落座 standard」，回执里注明 |
+| 档名 | 原样下发；宿主不认这个名字就整单失败，报错列出它认得的档 |
+
+`requires` 是**单次参数**，写这一单必须有的能力：能力标签（`files` / `edit` / `write` / `search` / `bash` / `subagent` / `workflow` / `skill` / `web` / `document` / `cordis` / `plugins`）、包名（`@deepseek-ai/dsh-tool-fs` 这类，按前缀命中：要求 `@deepseek-ai/dsh-plugin-manager` 时声明里的 `@deepseek-ai/dsh-plugin-manager/tools` 也算命中），或该档声明里出现的名字。建会话**之前**拿目标档的声明清单比对：
+
+- 缺任何一项 → 整单失败、不建会话（`preset-surface-missing`），报错列出缺哪个能力、该档声明了哪些；
+- 标签既不是能力名、不是 `@scope/pkg`、也不是已知工具名 → 整单失败（`requires-unknown`），报错列出可用标签——拼错就当场炸，不静默放行；
+- 宿主给不出声明清单（没有 `agentPresets.readDocument`）→ 整单失败，不拿「档名认得就对」冒充检查过。
+
+**MCP 不要写进 `requires`**：MCP 工具挂在 profile 层、不进任何内置档的声明，所以 `mcp__server__tool` 形态的工具名和 `mcp` 标签在任何档都判缺失，同样走 `preset-surface-missing`；报错会专门说明「MCP 工具不属 preset 声明面」，并给「去掉该项 / 换档」两条出路。要不要 MCP 是 profile 装没装的事，不是档位差异。
+
+判定依据是**预设的声明清单**（`readDocument` 回来的那份 YAML 里的插件行），不是新会话启动后的真实工具表——建会话之前没有第二套工具面可查。所以它判的是「这一档声明装了什么」，不是「跑起来一定调得通」。
+
+回执里的 `presetNote` 写明这一单的档从哪来：本次调用显式传入 / `launch-options.json` 的 `preset` / `auto` 取宿主当前默认档或宿主未设置而兜底 `standard` / 未传而宿主自决、落座 `standard`。被 agy 会话 preset 守门覆盖时，前面追加一句「agy 会话强制 standard（原档 X 已覆盖）」。三态无条件写入，依据永远可查。
+
 ### 启动选项（launch-options.json）
 
 `create_session` 每次执行都会读一份**本地 JSON 配置**。落点：**默认**与派送台账同目录，但只由这两个变量决定，与台账的落点变量无关：
@@ -78,18 +103,28 @@ $DSH_HOME/bot/session-create/launch-options.json      # 可用 DSH_SESSION_CREAT
 
 精确不变式：`DSH_SESSION_CREATE_LEDGER` **只搬台账**，不搬这份配置；这份配置的落点仍然只由 `DSH_SESSION_CREATE_LAUNCH_OPTIONS`（给了就用它）或 `$DSH_HOME`（缺省 `~/.dsh`）决定。所以两者碰巧同目录只是默认落点的结果，不是「跟着台账走」的规则——把台账搬到别处，配置仍留在原处。
 
-首次加载时若文件不存在，插件会**生成一份带 `//` 注释的默认模板**（只在整行注释上识别 `//`，不做 JSONC 解析；用户只改值，不改格式）。**模板各字段初值不取插件写死的占位值，而是生成那一刻读宿主「新建会话」的当前默认参数**（全局默认模型与档位、默认权限档、默认 agent preset、团队开关进程级默认；任一处读不到或抛错就逐字段回落到下表内置默认）。生成之后这份 JSON 就是单一事实源——宿主默认再变化也不会回写，要跟着变就自己改文件或删掉重新生成。字段与缺省值（即宿主读不到时的回落值）：
+首次加载时若文件不存在，插件会**生成一份带 `//` 注释的默认模板**（只在整行注释上识别 `//`，不做 JSONC 解析；用户只改值，不改格式）。**模板各字段初值不取插件写死的占位值，而是生成那一刻读宿主「新建会话」的当前默认参数**（全局默认模型与档位、默认权限档、团队开关进程级默认；任一处读不到或抛错就逐字段回落到下表内置默认）。**`preset` 是唯一例外**：初值恒为 `"auto"`，不再抄生成那一刻的宿主默认档——跟随宿主默认发生在**每次派单那一刻**，宿主之后换了默认档也照样跟得上。生成之后这份 JSON 就是单一事实源——宿主默认再变化也不会回写，要跟着变就自己改文件或删掉重新生成。字段与缺省值（即宿主读不到时的回落值）：
 
 | 字段 | 缺省 | 说明 |
 | --- | --- | --- |
 | `model` | `""` | 空 = 跟随宿主全局默认；填 `provider/model` 则每单派送都钉到这个模型 |
 | `effort` | `""` | 空 = 沿用派活会话的档位；只在 `model` 钉死时随 `selectModel` 透传 |
 | `permission` | `"danger-full-access"` | 派出去的会话默认开的权限档 |
-| `preset` | `"standard"` | 默认 agent 预设 |
+| `preset` | `"auto"` | 默认 agent 预设。`"auto"`＝每次派单时取宿主当前默认档、取不到兜底 `standard`；`"default"`＝不读宿主默认档、直接按 `standard` 建；其余＝档名 |
 | `team_mode` | `false` | `true` = 每单派送都开宿主 agent-team 模式 |
 | `deadlineMinutes` | `""` | 空 = 自动（按台账历史算）；填正整数则固定为该分钟数 |
 
 优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法、`deadlineMinutes` 非正数）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
+
+#### 设置面板（preset 默认档）
+
+宿主装了 `webServer` 服务时，插件顺手注册两条路由（`installPanel`，`ctx.inject(['webServer'])`）；宿主没这个服务就整块不注册，静默跳过，插件其余部分照常。
+
+- `GET /session-create/panel` —— 自包含 HTML 单列表单（不引外部资源）：选项是「按任务自动判定」（`auto`）、`default` 与各档名。保存就是改上一段那份 `launch-options.json` 的 `preset` 一个字段。
+- `GET /session-create/launch-options` —— 返回 `{ current, template, presets, source }`。
+- `POST /session-create/launch-options` —— body 只收 `{ preset }`，值必须是 `auto` / `default` / 宿主列得出来的档名；非法值或坏 body 回 `400` + `{ error }`，一个字节都不写。
+
+写盘走临时文件 + `rename` 原子替换，文件里其余字段与整行注释原样保留，写后回读校验，回读不到同样回 400。面板改的只是**默认值**：`create_session` 显式传 `preset` 时照旧压过它。GET 与 POST 是同一个 handler 按 `req.method` 分派——宿主对重复的 `(kind, path)` 直接抛错，不能注册成两条 route。
 
 #### 权限档
 
@@ -249,6 +284,9 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 | 工作区认不出 | 报错，**不回落**到默认工作区 |
 | `workspace`/`folder` 两个都给或都不给 | 报错 |
 | `preset` 名字宿主不认 | 报错，不建会话 |
+| `requires` 里的能力目标档没装（含写了 MCP 工具名或 `mcp` 标签） | 报错（`preset-surface-missing`），不建会话，列出缺哪个能力、该档声明了哪些 |
+| `requires` 里有认不出的标签 | 报错（`requires-unknown`），不建会话 |
+| 宿主给不出预设的声明清单 | 报错，不建会话 |
 | `model` 不是 `provider/model` | 报错（`model-invalid`），不建会话 |
 | `launch-options.json` 写错（未知字段 / 类型错 / 非法值 / 非正 `deadlineMinutes`）或读不出来 | 报错（`config-invalid`），不建会话 |
 | `team_mode: true` 但宿主没有 agent-team 能力，或设置失败 | 归档这个会话，整单报错，补写失败台账 |

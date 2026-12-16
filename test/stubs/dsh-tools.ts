@@ -3,7 +3,9 @@
 // （已实证：装在 profile 里的第三方插件 ds-bot 也是这么 `import { defineTool } from '@deepseek-ai/dsh-tools'`）。
 // 这里按 ds-bot 的实际用法反推最小形状，不是权威定义。
 export type Parameter = {
-  type: 'string' | 'number' | 'boolean'
+  type: 'string' | 'number' | 'boolean' | 'array'
+  // 真 SDK 的 `ArrayValueSchemaSpec`（asar 内 dsh-tools/src/schema.ts）：`{ type: 'array', items?: ValueSchemaSpec }`。
+  items?: Parameter
   required?: boolean
   description?: string
   enum?: readonly string[]

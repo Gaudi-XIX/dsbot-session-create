@@ -2,6 +2,15 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.14.0 · 2026-12-16
+
+**preset 从固定配置变成判据结果：缺省改 `auto`（跟随宿主当前默认档）、新增单次参数 `requires` 做建会话前的能力面校验与回执 `presetNote`，并给 `launch-options.json` 的 `preset` 默认值加了设置面板**
+
+- **成因**：`preset` 原先是「生成 `launch-options.json` 那一刻读一次宿主默认档，此后照着文件原样下发」的固定配置，与这一单要干什么无关。要动 DSH 本身（插件、宿主、preset、技能正文、客户端）的卡被派进 `standard`，拿不到 `cordis` 那套 `cordis_inspect` / `plugin-manager` / `plugin-market`；反过来把 `cordis` 写成默认也没有普适性。另一处缺口在事前：这一档到底装没装这单要用的工具，建会话前没有任何检查，档选错只能等被派会话跑到一半才发现工具不存在。判据（要不要动 DSH 本身）只有派单方读得到卡，插件看不到卡面，所以判据进工具描述、配置只留默认。
+- **改动**：`src/config.ts` 的 `DEFAULT_LAUNCH_CONFIG.preset` 由 `"standard"` 改为 `PRESET_DEFAULT_MARK = 'auto'`；模板生成不再取 `agentPresets.defaultId`，`preset` 初值恒写 `"auto"`（`hostInitialConfig` 同理，只回落其余字段），其余字段初值口径不变；新增特殊值 `default`：不读宿主默认档，直接按 `standard` 落座（宿主 `create` 的 `agentPreset` 必须带一个值，插件不把 `undefined` 丢给宿主），`presetNote` 注明「未传 preset，宿主自决，落座 standard」。`src/core.ts` 的 `mergeLaunchConfig` 改为 `auto` 不注入固定档、并回 `presetSource` 标明依据，`default` 落座 `standard`；`createSessionIn` 在 `effectivePreset` 定下后、权限应用前用目标档的声明清单核对 `requires`，缺能力 / 标签写错 / 声明面读不出分别整单失败、不建会话；回执新增 `presetNote`，写明档落自哪条依据（显式传入 / `launch-options.json` 默认档 / `auto` 取宿主默认或兜底 `standard` / 未传而宿主自决），agy 会话 preset 守门覆盖时追加覆盖来源。新增 `src/preset-surface.ts`（能力标签 → 插件模块的静态映射、`readDocument` 读声明清单、包名按前缀命中）。`src/index.ts` 的 `create_session` 参数表加 `requires`，工具描述加「要不要动 DSH 本身 → `cordis` / `standard`」判据段与 `requires` 用法。新增 `src/panel.ts`：宿主有 `webServer` 时注册 `/session-create/panel`（自包含 HTML 单列表单）与 `/session-create/launch-options`（GET 读 `{ current, template, presets, source }`；POST 只收 `{ preset }`，临时文件 + rename 改写 `launch-options.json` 的那一个字段，其余字段与整行注释原样保留，非法值或坏 body 回 400 且不写盘）。`README.md` 的 `preset` 参数行、模板说明段、字段表 `preset` 行同批改，并补 `requires` 行、「agent 预设与能力面」一节、`presetNote` 说明与「设置面板」一节。
+- **边界**：`launch-options.json` 的结构与其余字段语义不动——老配置把 `preset` 写死成某个档名时行为与改动前等价（照旧按文件下发），写 `auto` 才在每单派送那一刻跟随宿主默认。权限档逻辑（`RESTRICTIVE_PERMISSIONS` / `applyDenyOnly`）一字未动。`requires` 只对单次派单生效，不写进 `launch-options.json`。能力面判的是**预设的声明清单**（`readDocument` 回来的插件行），不是新会话启动后的真实工具表——建会话之前没有第二套工具面可查，所以它判的是「这一档声明装了什么」，不是「跑起来一定调得通」。MCP 工具由 profile 层提供、不进任何内置档的声明，写进 `requires` 一律判缺失，报错给出去掉该项的出路。面板只在宿主装了 `webServer` 时注册，没装时整块静默跳过，不影响插件其余部分。
+- **实测读数**：`bun test` = 326 pass / 0 fail / 1321 expect() calls / 326 tests across 10 files（基线 295 pass / 1194 expect / 8 files，净增 31 例）；`bun run build`（bun 1.3.13）重建 `index.js` 153,603 字节（sha256 `9ad1ee81aaf4ade89f9ad48f486c732fd79eb98a45dd42654aec20763009dba5`）。行为验证：真实打包产物 + 真实五份档位声明文本，走 `apply()` 注册的 `create_session` 正路 8 场景全过——`standard`/`cordis` 各带八项能力要求建会话成功（`agentPreset` 分别为 standard/cordis）、`auto` 取宿主默认档 cordis、`default` 落 standard、`chat` 同要求被拒（八项全缺，报错列出该档六个声明模块）、`cordis`+`document` 被拒、`standard`+`mcp__context7__query-docs` 被拒（MCP 专段）、未知标签被拒，四条拒绝路径 `create` 零调用；首次生成的 `launch-options.json` 模板 `preset` 初值 `"auto"`。tsc：本仓基线本就不可用（`baseUrl` 已被 TS 7 移除、无 node_modules），用 profile 的 `@types` 单编 `src` 仅既有 `AbortSignal.timeout` 处 9 条报错，本次新增代码零报错。宿主内热加载未做（需重启宿主，属红线），重启后验证步骤见 change 的 `tasks.md`「未验证项」。
+
 ## 0.13.2 · 2026-12-12
 
 **回执不再重复投递：投递链串行化（同一张回执在派活会话里出现两次）**

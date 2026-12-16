@@ -5,6 +5,7 @@
 // 让整棵插件树加载失败，preflight 那句可读报错就永远不会被执行。
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { installAutoResume } from './autoresume'
+import { installPanel } from './panel'
 import {
   SessionCreateError,
   createSessionIn,
@@ -49,6 +50,7 @@ const CREATE_DESCRIPTION = [
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A receipt is sent back to you only when that mark is present; without one nothing is sent, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". The receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends that requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
   'The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this.',
 ].join(' ') + '\n' + [
+  '选档判据（唯一一条）：这张卡要不要动 DSH 本身——插件 / 宿主 / preset / 技能正文 / 客户端——要 → `cordis`；不要 → `standard`。',
   '派会话前先自问三句：',
   '① 要落盘还是回传？落盘就在 prompt 里写死输出路径，只回摘要+路径。',
   '② 只有 Main Bot 能派吗？（值不值得做／范围多大／谁收口提交——三条不全就别派，交清单给 Main Bot）',
@@ -173,7 +175,8 @@ export function apply(ctx: HostCtx): void {
         prompt: { type: 'string', required: true, description: 'The message delivered into the new Session.' },
         workspace: { type: 'string', description: 'A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both.' },
         folder: { type: 'string', description: 'Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both.' },
-        preset: { type: 'string', description: 'Agent preset for the new Session, fixed when it is created: `standard`, `minimal`, `ptc` (tools run as code), or `cordis`. A name the host does not know is refused and the refusal lists the ones it has. Omit for the host default, unless `launch-options.json` has a non-empty `preset`.' },
+        preset: { type: 'string', description: 'Agent preset for the new Session, fixed when it is created. Three kinds of value: `auto` = do not pick one — use the host\'s current default preset, falling back to `standard` when the host reports none; `default` = do not pick one and do not read the host default — the Session lands on `standard`; any preset name (`standard`, `minimal`, `ptc`, or one this deployment declares) is checked against the host, and an unknown or broken name is refused with the list of names it has. Omit it and `launch-options.json` decides (`auto` there means the same as omitting). The result carries `presetNote`: one line stating which preset it landed on and why.' },
+        requires: { type: 'array', items: { type: 'string' }, description: 'Capabilities this card needs from the preset\'s declared plugins, checked before any Session is created. Three entry forms: a capability label (files / edit / write / search / bash / subagent / workflow / skill / document / cordis / plugins / web / todo / jobs / schedule / present / ask / plan), a package name (`@scope/pkg`, any declared module of that package counts), or a tool name (`read`, `bash`, `cordis_inspect`, `mcp__context7__query-docs`). Missing one entry fails the whole dispatch: no Session is made. MCP tools are mounted at the profile level, not by any preset, so an `mcp__*` entry always fails.' },
         permission: { type: 'string', description: 'Permission mode for the new Session, set with the host\'s own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. `read-only` and `workspace-write` are currently overridden to `danger-full-access` whether they come from this argument or from `launch-options.json`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session\'s approval policy to `never`: the host\'s auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing.' },
         model: { type: 'string', description: 'Model for the new Session, written `provider/model`. Omit it and the Session follows the host\'s global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made.' },
         effort: { type: 'string', description: 'Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session\'s own effort is passed through, unless `launch-options.json` has a non-empty `effort`.' },
@@ -206,6 +209,8 @@ export function apply(ctx: HostCtx): void {
             : `NOTE: permission "${result.permissionOverriddenFrom}" was overridden to "${result.permission}"; restrictive permissions are switched off in this plugin so a dispatched Session cannot stall on an approval. Set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one.`
           const permissionNote = result.permissionNote === undefined ? '' : `NOTE: ${result.permissionNote}`
           const modelNote = result.modelNote === undefined ? '' : `NOTE: ${result.modelNote}`
+          // 选档依据必须回传：auto/default 下「落在哪档」不是调用方写的那样，得有一句话说清是谁定的。
+          const presetNote = result.presetNote === undefined ? '' : `- ${result.presetNote}`
           // 插件自管 deadline 兜底：watch 的建与查都由 core/notify 内部完成（显式参数 > 配置 > 台账样本），
           // 派活方不再碰任何调度任务；这里只把如实结论转述出来。
           const deadlineNote = result.deadlineNote === undefined ? '' : `NOTE: ${result.deadlineNote}`
@@ -217,6 +222,7 @@ export function apply(ctx: HostCtx): void {
             ...(overrideNote === '' ? [] : [overrideNote]),
             ...(permissionNote === '' ? [] : [permissionNote]),
             ...(modelNote === '' ? [] : [modelNote]),
+            ...(presetNote === '' ? [] : [presetNote]),
             ...(returnToNote === '' ? [] : [returnToNote]),
             'The prompt is queued in the Session.',
             ledgerNote,
@@ -324,6 +330,9 @@ export function apply(ctx: HostCtx): void {
   // 安静满 120 秒、宿主复核为 idle、它自己派的活都停了，**且被派会话最终答复里有终态标记**时，
   // 用 controller.prompt(mode:'queue') 投一条短回执给派活人。
   // 这一处挂在 ctx 上而不是工具里 —— 没人调用工具时也要有东西替我们盯着（用户 2026-10-28 要求）。
+  // 设置页面板：档位下拉/默认档写回/launch-options.json 编辑（src/panel.ts，宿主半边自己的能力面）。
+  installPanel(ctx)
+
   installDispatchNotify(ctx)
 
   // 宿主启动自检（2026-10-28 用户要求）：延迟几秒读盘上的接手指针，把「刚重启过、先读指针」

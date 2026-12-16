@@ -48,6 +48,10 @@ function fakeCtx(options: {
   viaGetOnly?: boolean
   /** 宿主 agentPresets.list() 的回包；缺省给宿主那四个 */
   presets?: { id?: string; broken?: unknown }[]
+  /** 宿主 agentPresets.defaultId（auto 档取它）；不给就是「宿主没有默认档」，auto 兜底 standard */
+  hostDefaultPreset?: string
+  /** 宿主 agentPresets.readDocument()；不给就是宿主没有 readDocument（requires 判不可读） */
+  readDocument?: (id: string) => unknown
   /** commands.execute 的返回；缺省是 success */
   commandResult?: unknown
   /** true = 宿主没有 agentPresets / commands 这两个服务 */
@@ -166,11 +170,15 @@ function fakeCtx(options: {
       ? {}
       : {
           agentPresets: {
+            defaultId: options.hostDefaultPreset,
             async list() {
               calls.list.push(undefined)
               calls.order.push('list')
               return options.presets ?? [{ id: 'standard' }, { id: 'minimal' }, { id: 'ptc' }, { id: 'creator' }]
             },
+            ...(options.readDocument === undefined
+              ? {}
+              : { readDocument: async (id: string) => options.readDocument?.(id) }),
           },
           commands: {
             async execute(agent: unknown, line: string, attachments: unknown[], signal: AbortSignal) {
@@ -1397,5 +1405,123 @@ describe('修剪记废：台账修剪丢掉的欠回执行补写 abandoned/recor
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+// 2026-12-16 加：preset 三种写法（auto / default / 档名）与 requires 的能力核对。
+// 判据：auto 取宿主当前默认档、读不到兜底 standard；default 不替你选、落座 standard；
+// requires 在建会话之前核对档位声明面，缺一项整单失败，不留空会话。
+describe('选档：auto / default / 档名，以及依据回传', () => {
+  const base = { title: 't', prompt: 'p', workspace: 'w' }
+  const ws = { workspaces: { w: { id: 'w' } } }
+
+  test('auto（不写 preset）+ 宿主有默认档 → 用宿主默认档，依据写 auto', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, hostDefaultPreset: 'ptc' })
+    const result = await createSessionIn(ctx, base)
+    expect(calls.create[0].agentPreset).toBe('ptc')
+    expect(result.preset).toBe('ptc')
+    expect(result.presetNote).toContain('auto，取宿主当前默认档')
+  })
+
+  test('auto + 宿主没有默认档 → 落座 standard，依据写兜底', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    const result = await createSessionIn(ctx, base)
+    expect(calls.create[0].agentPreset).toBe('standard')
+    expect(result.preset).toBeUndefined()
+    expect(result.presetNote).toContain('宿主默认档未设置，兜底 standard')
+  })
+
+  test("'default' → 不读宿主默认档、落座 standard，依据写「宿主自决」", async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, hostDefaultPreset: 'ptc' })
+    const result = await createSessionIn(ctx, { ...base, preset: 'default' })
+    expect(calls.create[0].agentPreset).toBe('standard')
+    expect(result.preset).toBe('standard')
+    expect(result.presetNote).toContain('未传 preset，宿主自决，落座 standard')
+    // default 不是宿主里真有的档名，不该被送去查名单（查了就会 preset-unknown）。
+    expect(calls.list).toHaveLength(0)
+  })
+
+  test('显式档名 → 依据写「本次调用显式传入」', async () => {
+    const { ctx } = fakeCtx(ws)
+    const result = await createSessionIn(ctx, { ...base, preset: 'ptc' })
+    expect(result.presetNote).toContain('本次调用显式传入')
+  })
+
+  test('配置里的档名 → 依据写 launch-options.json，且台账记该档', async () => {
+    const dir = await tempFolder()
+    const path = join(dir, 'launch-options.json')
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission: 'danger-full-access',
+      preset: 'cordis',
+      team_mode: false,
+      deadlineMinutes: '',
+    }), 'utf8')
+    try {
+      const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }, { id: 'cordis' }] })
+      const result = await createSessionIn(ctx, base, { env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' } })
+      expect(calls.create[0].agentPreset).toBe('cordis')
+      expect(result.presetNote).toContain('launch-options.json 的 preset')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('requires：建会话之前核对档位声明面', () => {
+  const base = { title: 't', prompt: 'p', workspace: 'w' }
+  const ws = { workspaces: { w: { id: 'w' } } }
+  // 宿主 readDocument 的真实形状是 `{ content: <plugins YAML 文本> }`；这里给最小两档。
+  const standardDoc = { content: "- id: fs\n  name: '@deepseek-ai/dsh-tool-fs'\n- id: bash\n  name: '@deepseek-ai/dsh-tool-bash'\n" }
+  const cordisDoc = { content: "- id: fs\n  name: '@deepseek-ai/dsh-tool-fs'\n- id: cordis\n  name: '@deepseek-ai/dsh-tool-cordis'\n" }
+  const docs = (id: string) => (id === 'cordis' ? cordisDoc : standardDoc)
+
+  test('要求的能力都在声明面里 → 照常建会话', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }, { id: 'cordis' }], readDocument: docs })
+    await createSessionIn(ctx, { ...base, preset: 'standard', requires: ['files', 'read', 'bash'] })
+    expect(calls.create).toHaveLength(1)
+  })
+
+  test('缺一项 → preset-surface-missing，报错列出缺什么、该档声明了哪些、可用能力标签，且不建会话', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }, { id: 'cordis' }], readDocument: docs })
+    const error = (await createSessionIn(ctx, { ...base, preset: 'standard', requires: ['files', 'cordis'] }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('preset-surface-missing')
+    expect(error.message).toContain('"cordis"')
+    expect(error.message).toContain('@deepseek-ai/dsh-tool-fs')
+    expect(error.message).toContain('Capability labels')
+    expect(error.message).toContain('No Session was made')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('MCP 工具名任何档都判缺失，文案说明它不属声明面', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'cordis' }], readDocument: docs })
+    const error = (await createSessionIn(ctx, { ...base, preset: 'cordis', requires: ['mcp__context7__query-docs'] }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('preset-surface-missing')
+    expect(error.message).toContain('mcp__context7__query-docs')
+    expect(error.message).toContain('profile level')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('宿主没有 readDocument → preset-surface-unreadable，不拿 id 冒充检查过', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }] })
+    const error = (await createSessionIn(ctx, { ...base, preset: 'standard', requires: ['files'] }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('preset-surface-unreadable')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('未知条目 → requires-unknown，且不建会话', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }], readDocument: docs })
+    const error = (await createSessionIn(ctx, { ...base, preset: 'standard', requires: ['filez'] }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('requires-unknown')
+    expect(error.message).toContain('"filez"')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('requires 不是字符串数组 → requires-invalid，不建会话', async () => {
+    const { ctx, calls } = fakeCtx(ws)
+    const error = (await createSessionIn(ctx, { ...base, requires: 'files' as unknown as string[] }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('requires-invalid')
+    expect(calls.create).toHaveLength(0)
   })
 })
