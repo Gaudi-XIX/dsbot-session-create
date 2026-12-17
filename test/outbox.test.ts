@@ -126,6 +126,29 @@ describe('回执落盘账：记账规则', () => {  test('去重键 = 会话 id 
     expect(twice[0].lastAttemptAt).toBe(2_000_500)
   })
 
+  test('结局账落盘往返：ending / reason / turn 原样存活，headSeq 就是它自己的收口时刻', async () => {
+    const ending = entryOf({
+      receiptId: receiptIdOf('sess-e', 2_000_000),
+      sessionId: 'sess-e',
+      headSeq: 2_000_000,
+      endTime: 2_000_000,
+      ending: 'aborted',
+      reason: 'aborted',
+      turn: 2,
+      mark: '',
+    })
+    const path = pathFor('ending')
+    await writeOutbox(path, enqueueEntry([], ending))
+    const [back] = await readOutbox(path)
+    expect(back.ending).toBe('aborted')
+    expect(back.reason).toBe('aborted')
+    expect(back.turn).toBe(2)
+    expect(back.mark).toBe('')
+    expect(back.headSeq).toBe(back.endTime)
+    expect(kindOf(back)).toBe('receipt')
+    expect(back.status).toBe('pending')
+  })
+
   test('同一会话出了新终态：旧账被 superseded 收口，只留新的一条 pending', () => {
     const old = entryOf({ headSeq: 10, endTime: 2_000_000 })
     const fresh = entryOf({ receiptId: receiptIdOf('sess-1', 20), headSeq: 20, endTime: 2_000_100 })

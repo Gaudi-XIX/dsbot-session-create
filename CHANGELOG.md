@@ -2,6 +2,16 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.15.0 · 2026-12-17
+
+**异常结束的回执必达：非正常收尾（aborted / interrupted / error / blocked / max-tokens）当场记一条结局账，投一条 `[DISPATCH ENDED: <kind>]`**
+
+- **成因**：0.14 的回执只在「`completed` 且末条带终态标记」时投；非正常收尾落到 `capture` 的记废分支，账上记一条 `abandoned / not-completed` 就结束了——派活方一条消息都收不到，活停了没人知道，要等下一轮才发现。异常收尾没有正文可判（没有终态标记、可能连正文都没有），它的结论就是宿主 `turn/end` 直报的 `reason`，所以判定不能走「读正文找标记」那条路。
+- **改动**：`src/core.ts` 的 `handle()` 异常分支不再交给 `capture` 记废：取 `endTime = now()` → `clipEndingKind(reason)` 定 kind → `captureEnding()` 记一条结局账（`receiptId = sessionId@endTime`、`headSeq = endTime`、`ending`、`reason`、`turn`、`mark: ''`）→ 在同一个 `serialize` lane 里 `deliver(..., ending)` 投出。结局回执不套「终态已读免推」那道门（被读过的那段正文不是结论），也不等静默窗口。`src/outbox.ts` 的 `ReceiptEntry` 新增 `ending?`（`turn?` / `reason?` 是既有可选字段，本版沿用不改），`mark` 允许空串。`src/index.ts` 的 `create_session` 描述、插件入口注释同批改。回执正文由 `receiptText` 的 `ending` 分支生成：首行 `[Dispatch receipt · <title>] [DISPATCH ENDED: <kind>] · session … · ended …`，第二句写明「这次没做完、没有任何终态标记算数」，再按需带一行 `last output (may be partial)`（那一行本身是终态标记时不带），末句给下一步（`blocked` 与其余 kind 各一句）。
+- **边界**：结局账先写盘再投；写盘失败（宿主正在关停等）时跳过盘上幂等、照样投一次，重复由进程内 `endingSent`（按 receiptId）挡——跨进程不保证，重启会丢这一条，但不会再造出第二条。结局投出成功时两条都投（异常结局，以及之后若真有完成回执）；结局投失败留账时，后续完成回执按「同一单以最后一条为准」把它顶成 `superseded`，派活方拿到的是更新的完成结论。`[DISPATCH ENDED: <kind>]` 只是通知，不拦续投；`DISPATCH BLOCKED` 这类人工终态标记仍走 0.14 的完成路径。收口点统一走 `closeReceiptOfTurn`（按 `endTime` 在盘上定位这一轮的 pending 账、再按它的 `receiptId` 收），不带 `only` 的 `closeOutbox` 会把同会话后来的 pending 账一并标成 `delivered`。**回执量会上升**：每次异常收尾一条，宿主关停后重启时派活方会一次收到 N 条结局通报——这是需求要的行为（「停住也是结局」），不是噪声故障。只改本仓；`README.md` 的回执小节（「派完自动回执」）已同批改到本版口径——`README.md:225`「异常收尾另投结局回执」与 `README.md:227`「正常收尾无标记一律不投」由 LEAD 在 verify 前改写（`git diff README.md` 4+/2−），两条与本节同口径。
+- **实测读数**：`bun test` = 338 pass / 0 fail / 10 files（基线归档树 HEAD 327 pass / 10 files，净增 11 例；只跑 `test/notify.test.ts` 时两个「构建产物」用例红是既有顺序耦合，父提交的导出树同样 2 红）；`bun run build`（bun 1.3.13）重建 `index.js` 160.43 KB（160,429 字节，sha256 `e8b845e29b689acd7146e47dc908494efda4812d8143e798c71bbe51c8fae265`）。
+- **已知残留**：① 关停瞬间进程被杀在写账之前，这一条结局永久丢失（台账没有收口时刻，无从重建）；`captureEnding` 的 `await` 只把窗口压到「一次 outbox 原子写」以内，不能归零。② 同一会话同一毫秒两次异常结局，`receiptId` 相同，第二条只累加 `attempts` 不新增；单机单会话同毫秒两次 `turn/end` 概率极低且内容等价。③ `notifiedAt` 不写，「派活到结局」的短时长不混进 deadline 样本；代价是 `trimLedger` 会把这条已投结局的行仍当作欠账，补记一条 `record-gone` 收口账——只多一条账，不影响投递、不重投。④ `DSH_SESSION_CREATE_OUTBOX_DISABLE=1` 时结局回执只在本进程内投，不跨重启（与完成回执既有语义一致）。⑤ 非权威 ghost 目标（Bot 轮换中）与完成同口径：只投一次给旧会话、账仍 `pending` 记债。⑥ `blocked` 可能是暂时的：宿主用 `blocked` 表示停在等审批，批下来可能自己接着跑并再来一条完成回执，两条都是真实结局，正文的 blocked 专用句已提示「别急着重派」。⑦ 认不出的 reason 原样写进正文（`[DISPATCH ENDED: <新取值>]` + 一句「本插件不认识它」）：宁可原样透出，也不把它吞成成功。⑧ 收口走 `closeReceiptOfTurn`：读盘定位与收口是两步、不共用一把锁——并发窗口下读不到这张账时兜成按 `endTime` 现算的 id（对完成账必不命中），结果是这一轮不会被误收口、下次 `reconcile` 可能重投一次（at-least-once，不是 at-most-once）；进程内 `endingSent` 只增不清，随进程退出归零。
+
 ## 0.14.0 · 2026-12-16
 
 **preset 从固定配置变成判据结果：缺省改 `auto`（跟随宿主当前默认档）、新增单次参数 `requires` 做建会话前的能力面校验与回执 `presetNote`，并给 `launch-options.json` 的 `preset` 默认值加了设置面板**

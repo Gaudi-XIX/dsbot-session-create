@@ -1,5 +1,7 @@
 # dsbot-session-create
 
+产品原则见同目录 [`PRODUCT.md`](PRODUCT.md)：动手改这个插件之前先读它。
+
 > 给 DSH 加四个会话工具的宿主插件。放弃界面与云端中转，直接调用宿主会话控制器；派会话默认跟随宿主全局模型、全权限档，停下的会话一律续投同一条不另开。终态回执落盘必达；终态标记只管回执，不拦续投。
 
 给 DSH 加四个工具：
@@ -220,9 +222,9 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 **投递目标是派活 Bot 的当前会话，不是派单那刻的 id**：0.13.1 起回执按台账里的 `dispatcherBotId` 解析目标——① 该 Bot 此刻的 `sessionId`；②「`bots[*].sessionId` 等于台账 id」反查；③ `bots[*].segments[].sessionId` 唯一命中；④ 都不命中才退回台账 id。只有解析结果确实等于该 Bot 当前会话（权威目标）时才写 `notifiedAt` 并 `delivered`；Bot 已知、但目标不是它此刻的会话时，只投一次并记 `deliveredTo` + `ghostDeliveredAt`，账仍 `pending`、继续重试，不把回执静默结清在没人读的旧段上。插件够不着派活方的上游——结论送到派活 Bot 之后怎么转给最初的请求方，由宿主的回合路由决定，不在本插件内。
 
-- **只认正常收尾**：`aborted`（关停/叫停）、`interrupted`（重启掐断）、`error`、`blocked`、`max-tokens`，以及认不出来的取值，一律不进静默窗口、一个回执都不发（`COMPLETED_REASON`，门一）。取值来自 2026-11-03 全扫本机 `<DSH_HOME>/data/sessions/**`（当日 1,740 份文件、7,851 条 `turn/end`）的统计：`completed` 6,914 / `aborted` 464 / `error` 171 / `blocked` 153 / `interrupted` 121 / `max-tokens` 29。
+- **异常收尾另投结局回执**（0.15.0）：`aborted`（关停/叫停）、`interrupted`（重启掐断）、`error`、`blocked`、`max-tokens`、以及认不出来的取值，不进静默窗口、也不走上面那条「读正文找标记」的路——宿主 `turn/end` 直报的 `reason` 就是这一单的结论，插件当场记一条结局账（`ending`）并投一条 `[DISPATCH ENDED: <kind>]`（`captureEnding` + `deliver` 的 `isEnding` 分支）。结局回执不套「终态已读免推」，也不写 `notifiedAt`（免得把「派活到结局」的短时长混进 deadline 样本）。`ended <stamp>` 括号里的 `reason` 就是 kind，宿主没给时记 `unknown`。取值来自 2026-11-03 全扫本机 `<DSH_HOME>/data/sessions/**`（当日 1,740 份文件、7,851 条 `turn/end`）的统计：`completed` 6,914 / `aborted` 464 / `error` 171 / `blocked` 153 / `interrupted` 121 / `max-tokens` 29。
 - **还在等自己派的活就不算收口**：台账里 `dispatcherSessionId` 指向它、宿主又报着没停的子会话，说明它是在等它们（`firstBusyChild`，门三）。等的时候不投；子会话停下、它被叫醒再跑一轮、这一轮没有在跑的子会话，才投。
-- **无标记一律不投**：既包括「这一轮干完了、还在等自己派出去的活」，也包括「忘了写标记」；正文中间引用标记同样不算（只认末尾）。另外，`page` 不在宿主服务面、`page` 抛错或超时、拿不到 `seq`、末条 `assistant` 正文为空——都发声一行日志后**不投**。宁可漏一条，也不投一条假回执。
+- **正常收尾无标记一律不投**：既包括「这一轮干完了、还在等自己派出去的活」，也包括「忘了写标记」；正文中间引用标记同样不算（只认末尾）。另外，`page` 不在宿主服务面、`page` 抛错或超时、拿不到 `seq`、末条 `assistant` 正文为空——都发声一行日志后**不投**（异常收尾不受这条约束：它的结论来自 `reason`，正文只用来带一行「可能不完整的末行输出」）。宁可漏一条，也不投一条假回执。
 
 - **派活方已读过终态就不再重投**：投回执前先比对台账里这一单的 `lastReadSeq`（派活方上次读到的事件序号）与子会话终态位置（headSeq）。若派活方在子会话运行期间已主动调用 `read_session_transcript` 读到了终态（`lastReadSeq >= headSeq`），说明它已经看到结论，插件随即跳过这一次重复回执、不再往派活方队列塞旁路通知，并记下 `notifiedAt` 收口——堵住「先手动读到结论、稍后又收一遍回执」的双重事故。只有读到终态位置才算数，只读到中间过程仍照常投递。
 

@@ -47,7 +47,7 @@ const CREATE_DESCRIPTION = [
   'When `model` is omitted, the Session follows the host\'s global default model (selected in the DSH GUI). Pin a specific model only by giving `model` as `provider/model`; if an explicit model cannot be resolved, the Session still starts and the difference is reported in `modelNote`. A config file may also supply these launch options; see `launch-options.json`.',
   'The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.',
   'Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.',
-  'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A receipt is sent back to you only when that mark is present; without one nothing is sent, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". The receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends that requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
+  'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
   'The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this.',
 ].join(' ') + '\n' + [
   '选档判据（唯一一条）：这张卡要不要动 DSH 本身——插件 / 宿主 / preset / 技能正文 / 客户端——要 → `cordis`；不要 → `standard`。',
@@ -326,9 +326,11 @@ export function apply(ctx: HostCtx): void {
     }),
   )
 
-  // 完成回执：监听宿主的会话事件面（turn/start · turn/end），只认台账里本插件派出去的会话；
-  // 安静满 120 秒、宿主复核为 idle、它自己派的活都停了，**且被派会话最终答复里有终态标记**时，
+  // 回执：监听宿主的会话事件面（turn/start · turn/end），只认台账里本插件派出去的会话。
+  // 完成回执：安静满 120 秒、宿主复核为 idle、它自己派的活都停了，**且被派会话最终答复里有终态标记**时，
   // 用 controller.prompt(mode:'queue') 投一条短回执给派活人。
+  // 结局回执（0.15.0）：非正常收尾（aborted / interrupted / error / blocked / max-tokens）不等静默窗口，
+  // 当场记一条结局账并投一次 —— 宿主直报的 reason 就是结论，不读正文、不判终态标记。
   // 这一处挂在 ctx 上而不是工具里 —— 没人调用工具时也要有东西替我们盯着（用户 2026-10-28 要求）。
   // 设置页面板：档位下拉/默认档写回/launch-options.json 编辑（src/panel.ts，宿主半边自己的能力面）。
   installPanel(ctx)

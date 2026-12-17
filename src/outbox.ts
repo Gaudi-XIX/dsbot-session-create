@@ -30,7 +30,7 @@ export const RECEIPT_RETENTION_MS = 86_400_000
 export const RECEIPT_OUTBOX_MAX = 100
 
 export type ReceiptStatus = 'pending' | 'delivered' | 'abandoned'
-/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts / 台账里已经没有这一单 / 正常收尾却无终态标记（no-mark）/ 非正常收尾（not-completed，aborted・error 等）/ 宿主给不出读正文的能力、正文读不出来（unreadable）。 */
+/** 为什么放弃：被同一单更新的终态顶掉 / 派活方会话已经没了 / 试满了 max-attempts / 台账里已经没有这一单 / 正常收尾却无终态标记（no-mark）/ 非正常收尾（not-completed：0.14.0 及更早写下的旧账专用，0.15.0 起不再新增——异常收尾改投结局回执）/ 宿主给不出读正文的能力、正文读不出来（unreadable）。 */
 export type ReceiptAbandonReason =
   | 'superseded'
   | 'dispatcher-gone'
@@ -60,6 +60,8 @@ export type ReceiptEntry = {
   mark: string
   turn?: number
   reason?: string
+  /** 0.15.0 起：宿主直报的结束原因（异常结局回执才有）。完成回执没有这个字段。 */
+  ending?: string
   endTime: number
   status: ReceiptStatus
   attempts: number
