@@ -312,6 +312,149 @@ describe('参数校验 fail-closed', () => {
   })
 })
 
+// launch-options.json 里的 workspace/folder 是「这一单没给位置时」的默认值。
+// 定序固定：显式参数 > 配置 workspace > 配置 folder；两个都没给才 no-placement。
+describe('位置默认值：配置补位置，显式压过默认', () => {
+  const base = { title: 't', prompt: 'p' }
+  const ws = { workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } }
+
+  async function withConfig(
+    config: Record<string, unknown>,
+    run: (path: string) => Promise<void>,
+  ): Promise<void> {
+    const dir = await tempFolder()
+    const path = join(dir, 'launch-options.json')
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission: 'danger-full-access',
+      preset: 'auto',
+      team_mode: false,
+      deadlineMinutes: '',
+      workspace: '',
+      folder: '',
+      ...config,
+    }), 'utf8')
+    try {
+      await run(path)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  test('config supplies placement：workspace 优先，workspace 空则用 folder，双空才 no-placement', async () => {
+    // 1) 配置 workspace 非空 → 用该工作区
+    await withConfig({ workspace: 'ws-1' }, async (path) => {
+      const { ctx, calls } = fakeCtx({ ...ws, workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } })
+      const result = await createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.create[0]?.cwd).toBe('F:\\workspaces\\ws-1')
+      expect(result.placement).toContain('投标')
+    })
+
+    // 2) 配置 workspace 空、folder 非空 → 用文件夹（这就是「未分组」）
+    const folderDir = await tempFolder()
+    try {
+      await withConfig({ folder: folderDir }, async (path) => {
+        const { ctx, calls } = fakeCtx(ws)
+        const result = await createSessionIn(ctx, base, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.cwd).toBe(folderDir)
+        expect(result.placement).toContain(folderDir)
+      })
+    } finally {
+      await rm(folderDir, { recursive: true, force: true })
+    }
+
+    // 3) 两个都空 → no-placement，且一个会话都没建
+    await withConfig({}, async (path) => {
+      const { ctx, calls } = fakeCtx(ws)
+      await expect(createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })).rejects.toMatchObject({ code: 'no-placement' })
+      expect(calls.create).toHaveLength(0)
+    })
+  })
+
+  test('显式位置压过配置：显式 folder + 配置 workspace → 用显式 folder，不炸 two-placements', async () => {
+    const folderDir = await tempFolder()
+    try {
+      await withConfig({ workspace: 'ws-1' }, async (path) => {
+        const { ctx, calls } = fakeCtx(ws)
+        const result = await createSessionIn(ctx, { ...base, folder: folderDir }, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.cwd).toBe(folderDir)
+        expect(result.placement).toContain(folderDir)
+      })
+    } finally {
+      await rm(folderDir, { recursive: true, force: true })
+    }
+  })
+
+  // 对称方向：显式 workspace + 配置 folder。合并位那两个守卫缺一个就会在这里炸——
+  // 不是拼出 two-placements，而是把配置 folder 也塞进 options。
+  test('显式位置压过配置：显式 workspace + 配置 folder → 用显式 workspace，不炸 two-placements', async () => {
+    const folderDir = await tempFolder()
+    try {
+      await withConfig({ folder: folderDir }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } })
+        const result = await createSessionIn(ctx, { ...base, workspace: 'ws-1' }, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.cwd).toBe('F:\\workspaces\\ws-1')
+        expect(result.placement).toContain('投标')
+      })
+    } finally {
+      await rm(folderDir, { recursive: true, force: true })
+    }
+  })
+
+  test('配置里的 folder 不是已存在目录 → folder-missing，不建会话', async () => {
+    await withConfig({ folder: 'C:\\definitely\\not\\a\\folder' }, async (path) => {
+      const { ctx, calls } = fakeCtx(ws)
+      await expect(createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })).rejects.toMatchObject({ code: 'folder-missing' })
+      expect(calls.create).toHaveLength(0)
+    })
+  })
+})
+
+// 一次真派单把四个自定义参数一起带上：它们各自落到该去的地方，不是「收下了但没用」。
+describe('端到端：一次派单带自定义参数（end-to-end custom params）', () => {
+  test('preset / permission / model / workspace 四项都被透传', async () => {
+    const { ctx, calls } = fakeCtx({
+      workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } },
+      presets: [{ id: 'standard' }, { id: 'cordis' }],
+    })
+    const result = await createSessionIn(ctx, {
+      title: '带参数的派单',
+      prompt: '干活',
+      preset: 'cordis',
+      permission: 'danger-full-access',
+      model: 'magpie-gateway/group/pool',
+      effort: 'high',
+      workspace: 'ws-1',
+    })
+    expect(calls.create[0]).toMatchObject({ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'cordis' })
+    expect(calls.selectModel[0]).toMatchObject({
+      provider: 'magpie-gateway',
+      model: 'group/pool',
+      reasoningEffort: 'high',
+    })
+    expect(calls.command.map(call => call[1])).toEqual(['/permission danger-full-access'])
+    expect(result).toMatchObject({
+      preset: 'cordis',
+      permission: 'danger-full-access',
+      model: 'magpie-gateway/group/pool',
+      effort: 'high',
+    })
+  })
+})
+
 describe('folder 落位', () => {
   test('存在的目录 → cwd 落位，改名 + 投递', async () => {
     const dir = await tempFolder()

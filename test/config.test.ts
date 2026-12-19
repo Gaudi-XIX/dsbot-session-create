@@ -73,7 +73,52 @@ describe('launch-options.json 本地启动配置', () => {
       preset: 'ptc',
       team_mode: true,
       deadlineMinutes: 12,
+      workspace: '',
+      folder: '',
     })
+  })
+
+  test('老配置（只有 6 个键）照旧可读：两个新字段缺省按空串', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'legacy-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    await writeFile(path, [
+      '{',
+      '  "model": "",',
+      '  "effort": "",',
+      '  "permission": "danger-full-access",',
+      '  "preset": "auto",',
+      '  "team_mode": false,',
+      '  "deadlineMinutes": ""',
+      '}',
+      '',
+    ].join('\n'))
+    expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+  })
+
+  test('位置两个字段：写字符串即生效，模板里带它们的注释与键', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'placement-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission: 'danger-full-access',
+      preset: 'auto',
+      team_mode: false,
+      deadlineMinutes: '',
+      workspace: 'ws-1',
+      folder: 'C:\\proj',
+    }))
+    const loaded = loadLaunchConfig({ env: envOf(path), log: () => {} })
+    expect(loaded.workspace).toBe('ws-1')
+    expect(loaded.folder).toBe('C:\\proj')
+
+    const fresh = join(dir, 'fresh', LAUNCH_OPTIONS_FILE)
+    loadLaunchConfig({ env: envOf(fresh), log: () => {} })
+    const text = await readFile(fresh, 'utf8')
+    expect(text).toContain('"workspace": ""')
+    expect(text).toContain('"folder": ""')
+    expect(text).toContain('// workspace: 空串＝未分组')
+    expect(text).toContain('// folder: 只在 workspace 为空时生效')
   })
 
   test('未知字段、错类型、坏 model、非正 deadline 一律 config-invalid', async () => {
@@ -89,6 +134,8 @@ describe('launch-options.json 本地启动配置', () => {
       '{"deadlineMinutes":-1}',
       '{"deadlineMinutes":"5"}',
       '{"team_mode":"true"}',
+      '{"workspace":42}',
+      '{"folder":true}',
       '[]',
       '{broken',
     ]
@@ -140,6 +187,8 @@ describe('launch-options.json 本地启动配置', () => {
       preset: 'auto',
       team_mode: true,
       deadlineMinutes: '',
+      workspace: '',
+      folder: '',
     })
     const text = await readFile(path, 'utf8')
     expect(text).toContain('"model": "prov-a/grp/pool"')
@@ -155,6 +204,8 @@ describe('launch-options.json 本地启动配置', () => {
       preset: 'auto',
       team_mode: true,
       deadlineMinutes: '',
+      workspace: '',
+      folder: '',
     })
   })
 

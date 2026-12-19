@@ -286,6 +286,9 @@ export type SessionOptions = {
   effort?: string
   team_mode?: boolean
   deadlineMinutes?: number
+  /** 位置：显式参数先落到这里，`launch-options.json` 的默认值只补缺（见 mergeLaunchConfig）。 */
+  workspace?: string
+  folder?: string
 }
 export type CreateSessionOptions = {
   timeoutMs?: number
@@ -333,9 +336,8 @@ export function validate(args: CreateArgs): { title: string; prompt: string; fol
   if (folder !== undefined && workspace !== undefined) {
     throw new SessionCreateError('two-placements', 'give either folder or workspace, not both; no Session was made.')
   }
-  if (folder === undefined && workspace === undefined) {
-    throw new SessionCreateError('no-placement', 'give exactly one of folder or workspace; no Session was made.')
-  }
+  // 「两个都没给」不在这里判：配置里的默认位置能补上这一单没给的位置，判定因此后移到
+  // createSessionIn 的合并之后（见那里的 no-placement）。
   return { title, prompt, folder, workspace }
 }
 
@@ -479,6 +481,12 @@ function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { per
   if (options.team_mode === undefined && config.team_mode) options.team_mode = true
   if (options.deadlineMinutes === undefined && config.deadlineMinutes !== '') {
     options.deadlineMinutes = config.deadlineMinutes
+  }
+  // 位置的定序只在这一处表达：显式参数 > 配置 workspace > 配置 folder。显式给了任何一项就整段跳过，
+  // 两个合并位都不单独补——否则「显式 folder + 配置 workspace」会拼出一个 two-placements。
+  if (options.workspace === undefined && options.folder === undefined) {
+    if (config.workspace !== '') options.workspace = config.workspace
+    else if (config.folder !== '') options.folder = config.folder
   }
   return { permissionFromConfig, presetFromConfig }
 }
@@ -910,6 +918,10 @@ export async function createSessionIn(
   }
   const { title, prompt, folder, workspace } = validate(args)
   const options = readOptions(args)
+  // 显式位置先落进 options，让合并位只补缺：位置定序（显式 > 配置 workspace > 配置 folder）
+  // 因此只由 mergeLaunchConfig 一处表达。
+  if (workspace !== undefined) options.workspace = workspace
+  if (folder !== undefined) options.folder = folder
   // 配置在 preflight 之后、任何会话创建之前读：坏配置 fail-closed，不能让会话落到错的启动档上。
   const launchConfig = loadLaunchConfig({
     env: (opts.env as NodeJS.ProcessEnv | undefined) ?? process.env,
@@ -923,6 +935,13 @@ export async function createSessionIn(
     },
   })
   const merged = mergeLaunchConfig(options, launchConfig)
+  // 「两个都没给」等到合并之后才判：配置里的 workspace/folder 能补上这一单没给的位置。
+  // 错误码与文案与改动前逐字一致，只是判定时点从 validate() 后移到配置合并之后。
+  const placementWorkspace = options.workspace
+  const placementFolder = options.folder
+  if (placementWorkspace === undefined && placementFolder === undefined) {
+    throw new SessionCreateError('no-placement', 'give exactly one of folder or workspace; no Session was made.')
+  }
   const permissionFromConfig = merged.permissionFromConfig
   // 受限档守卫落在合并之后：工具参数与配置文件给的都是同一个最终 permission，同一道闸。
   const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig)
@@ -962,7 +981,7 @@ export async function createSessionIn(
       'this harness has no approval service, so an `auto` dispatch cannot be made deny-only. No Session was made.',
     )
   }
-  const { placement, text } = await resolvePlacement(ctx, folder, workspace)
+  const { placement, text } = await resolvePlacement(ctx, placementFolder, placementWorkspace)
 
   // 模型必须在**建会话之前**定下来：显式给的用显式值，否则用派活那个 Bot 正在用的模型。
   // 两者都没有就整单不建——宁可失败，也不留一条会落到宿主全局默认模型上的会话

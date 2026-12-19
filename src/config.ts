@@ -13,6 +13,12 @@ export type LaunchConfig = {
   preset: string
   team_mode: boolean
   deadlineMinutes: number | ''
+  // 位置默认值（表单里的「工作区」与「未分组」）：
+  //   workspace 非空 → 用这个工作区（id 或精确路径），folder 忽略；
+  //   workspace 为空、folder 非空 → 用这个文件夹，即「未分组」：会话不加入任何工作区；
+  //   两个都空 → 不提供默认位置，每单必须自己给。
+  workspace: string
+  folder: string
 }
 
 // preset 字段的两个特殊值（不是宿主里真有的预设名）：
@@ -30,6 +36,8 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   preset: PRESET_DEFAULT_MARK,
   team_mode: false,
   deadlineMinutes: '',
+  workspace: '',
+  folder: '',
 }
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG))
@@ -88,6 +96,8 @@ function renderTemplate(config: LaunchConfig): string {
     preset: config.preset,
     team_mode: config.team_mode,
     deadlineMinutes: config.deadlineMinutes,
+    workspace: config.workspace,
+    folder: config.folder,
   }, null, 2)
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -100,6 +110,8 @@ function renderTemplate(config: LaunchConfig): string {
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+// workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
+// folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -121,7 +133,15 @@ function validateString(value: unknown, field: string, fallback: string): string
   return trimmed || fallback
 }
 
-function validateLaunchConfig(value: unknown): LaunchConfig {
+// 后来才加进配置的字段（workspace / folder）走这一条：缺省按空串读，写了就必须是字符串。
+// 老用户的 launch-options.json 只有 6 个键，升级后不能因为缺字段就整单 fail-closed。
+function validateOptionalString(value: unknown, field: string): string {
+  if (value === undefined) return ''
+  if (typeof value !== 'string') throw invalid(`launch-options.json: ${field} 必须是字符串`)
+  return value.trim()
+}
+
+export function validateLaunchConfig(value: unknown): LaunchConfig {
   if (!isPlainObject(value)) throw invalid('launch-options.json: 顶层必须是对象')
   for (const key of Object.keys(value)) {
     if (!CONFIG_KEYS.has(key)) throw invalid(`launch-options.json: 未知字段 ${key}`)
@@ -156,7 +176,19 @@ function validateLaunchConfig(value: unknown): LaunchConfig {
     deadlineMinutes = value.deadlineMinutes
   }
 
-  return { model, effort, permission, preset, team_mode: teamMode, deadlineMinutes }
+  const workspaceValue = validateOptionalString(value.workspace, 'workspace')
+  const folderValue = validateOptionalString(value.folder, 'folder')
+
+  return {
+    model,
+    effort,
+    permission,
+    preset,
+    team_mode: teamMode,
+    deadlineMinutes,
+    workspace: workspaceValue,
+    folder: folderValue,
+  }
 }
 
 function configPath(options: LoadOptions): string {

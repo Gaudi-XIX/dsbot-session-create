@@ -168,7 +168,9 @@ var DEFAULT_LAUNCH_CONFIG = {
   permission: "danger-full-access",
   preset: PRESET_DEFAULT_MARK,
   team_mode: false,
-  deadlineMinutes: ""
+  deadlineMinutes: "",
+  workspace: "",
+  folder: ""
 };
 var CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG));
 function hostInitialConfig(host) {
@@ -205,7 +207,9 @@ function renderTemplate(config) {
     permission: config.permission,
     preset: config.preset,
     team_mode: config.team_mode,
-    deadlineMinutes: config.deadlineMinutes
+    deadlineMinutes: config.deadlineMinutes,
+    workspace: config.workspace,
+    folder: config.folder
   }, null, 2);
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -218,6 +222,8 @@ function renderTemplate(config) {
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
+// workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
+// folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -235,6 +241,13 @@ function validateString(value, field, fallback) {
     throw invalid(`launch-options.json: ${field} 必须是字符串`);
   const trimmed = value.trim();
   return trimmed || fallback;
+}
+function validateOptionalString(value, field) {
+  if (value === undefined)
+    return "";
+  if (typeof value !== "string")
+    throw invalid(`launch-options.json: ${field} 必须是字符串`);
+  return value.trim();
 }
 function validateLaunchConfig(value) {
   if (!isPlainObject(value))
@@ -269,7 +282,18 @@ function validateLaunchConfig(value) {
     }
     deadlineMinutes = value.deadlineMinutes;
   }
-  return { model, effort, permission, preset, team_mode: teamMode, deadlineMinutes };
+  const workspaceValue = validateOptionalString(value.workspace, "workspace");
+  const folderValue = validateOptionalString(value.folder, "folder");
+  return {
+    model,
+    effort,
+    permission,
+    preset,
+    team_mode: teamMode,
+    deadlineMinutes,
+    workspace: workspaceValue,
+    folder: folderValue
+  };
 }
 function configPath(options) {
   const env = options.env ?? process.env;
@@ -601,9 +625,6 @@ function validate(args) {
   if (folder !== undefined && workspace !== undefined) {
     throw new SessionCreateError("two-placements", "give either folder or workspace, not both; no Session was made.");
   }
-  if (folder === undefined && workspace === undefined) {
-    throw new SessionCreateError("no-placement", "give exactly one of folder or workspace; no Session was made.");
-  }
   return { title, prompt, folder, workspace };
 }
 var RESTRICTIVE_PERMISSIONS = ["read-only", "workspace-write"];
@@ -706,6 +727,12 @@ function mergeLaunchConfig(options, config) {
     options.team_mode = true;
   if (options.deadlineMinutes === undefined && config.deadlineMinutes !== "") {
     options.deadlineMinutes = config.deadlineMinutes;
+  }
+  if (options.workspace === undefined && options.folder === undefined) {
+    if (config.workspace !== "")
+      options.workspace = config.workspace;
+    else if (config.folder !== "")
+      options.folder = config.folder;
   }
   return { permissionFromConfig, presetFromConfig };
 }
@@ -977,6 +1004,10 @@ async function createSessionIn(ctx, args, opts = {}) {
   }
   const { title, prompt, folder, workspace } = validate(args);
   const options = readOptions(args);
+  if (workspace !== undefined)
+    options.workspace = workspace;
+  if (folder !== undefined)
+    options.folder = folder;
   const launchConfig = loadLaunchConfig({
     env: opts.env ?? process.env,
     home: opts.home ?? homedir2(),
@@ -988,6 +1019,11 @@ async function createSessionIn(ctx, args, opts = {}) {
     }
   });
   const merged = mergeLaunchConfig(options, launchConfig);
+  const placementWorkspace = options.workspace;
+  const placementFolder = options.folder;
+  if (placementWorkspace === undefined && placementFolder === undefined) {
+    throw new SessionCreateError("no-placement", "give exactly one of folder or workspace; no Session was made.");
+  }
   const permissionFromConfig = merged.permissionFromConfig;
   const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig);
   const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote;
@@ -1008,7 +1044,7 @@ async function createSessionIn(ctx, args, opts = {}) {
   if (options.permission === AUTO_PERMISSION && ctx.approval === undefined) {
     throw new SessionCreateError("host-missing", "this harness has no approval service, so an `auto` dispatch cannot be made deny-only. No Session was made.");
   }
-  const { placement, text } = await resolvePlacement(ctx, folder, workspace);
+  const { placement, text } = await resolvePlacement(ctx, placementFolder, placementWorkspace);
   const explicit = options.model === undefined ? undefined : parseModelRef(options.model);
   const created = await controller.create?.({ ...placement, agentPreset: effectivePreset });
   const sessionId = created?.sessionId;
@@ -2824,8 +2860,19 @@ import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, unl
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname5, join as join5 } from "node:path";
 var PANEL_ROUTE = "/session-create/launch-options";
-var PANEL_PAGE_ROUTE = "/session-create/panel";
 var FALLBACK_PRESET_IDS = ["standard", "cordis", "chat", "ptc", "minimal"];
+var FALLBACK_PERMISSION = "danger-full-access";
+var UNGROUPED_LABEL = "未分组";
+var EDITABLE_FIELDS = [
+  "model",
+  "effort",
+  "permission",
+  "preset",
+  "team_mode",
+  "deadlineMinutes",
+  "workspace",
+  "folder"
+];
 var BODY_LIMIT_BYTES = 64 * 1024;
 function serviceOf(host, name) {
   try {
@@ -2847,6 +2894,9 @@ function launchOptionsPath(env, home) {
   if (override)
     return override;
   return join5(sessionCreateDir(env, home), LAUNCH_OPTIONS_FILE);
+}
+function asPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
 }
 function toPresetOption(raw) {
   const record = raw;
@@ -2873,13 +2923,259 @@ async function listPresets(host) {
   } catch {}
   return { presets: FALLBACK_PRESET_IDS.map((id) => ({ id })), source: "fallback" };
 }
-async function readSnapshot(host) {
+function presetOptionsOf(presets) {
+  return presets.map((preset) => {
+    const option = { value: preset.id, label: preset.name ?? preset.id };
+    if (preset.description !== undefined)
+      option.note = preset.description;
+    else if (preset.broken === true)
+      option.note = "（宿主标记该档已损坏）";
+    return option;
+  });
+}
+function permissionCandidates(host) {
+  try {
+    const registry = serviceOf(host, "permissionPresets");
+    const names = registry?.names;
+    if (Array.isArray(names)) {
+      const values = names.filter((name) => typeof name === "string" && name.trim() !== "").map((name) => name.trim());
+      if (values.length > 0) {
+        return { options: values.map((value) => ({ value, label: value })), source: "host" };
+      }
+    }
+  } catch {}
+  return { options: [{ value: FALLBACK_PERMISSION, label: FALLBACK_PERMISSION }], source: "fallback" };
+}
+function workspaceOptionOf(raw) {
+  const record = asPlainObject(raw);
+  if (record === undefined)
+    return;
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  if (id === "")
+    return;
+  const title = typeof record.title === "string" && record.title.trim() !== "" ? record.title.trim() : undefined;
+  const path = typeof record.path === "string" && record.path.trim() !== "" ? record.path.trim() : undefined;
+  const option = { value: id, label: title ?? path ?? id };
+  if (path !== undefined && path !== option.label)
+    option.note = path;
+  return option;
+}
+function workspaceCandidates(host) {
+  const ungrouped = { value: "", label: UNGROUPED_LABEL, note: "会话不加入任何工作区，位置取文件夹那一列" };
+  try {
+    const registry = serviceOf(host, "workspaceRegistry");
+    const listed = typeof registry?.list === "function" ? registry.list() : undefined;
+    if (Array.isArray(listed)) {
+      const options = listed.map(workspaceOptionOf).filter((option) => option !== undefined).filter((option) => option.value !== "");
+      if (options.length > 0)
+        return { options: [ungrouped, ...options], source: "host" };
+    }
+  } catch {}
+  return { options: [ungrouped], source: "fallback" };
+}
+function effortOptionsOf(model) {
+  const reasoning = asPlainObject(model.reasoning);
+  if (reasoning === undefined || !Array.isArray(reasoning.efforts))
+    return [];
+  const options = [];
+  for (const raw of reasoning.efforts) {
+    const effort = asPlainObject(raw);
+    if (effort === undefined || typeof effort.id !== "string" || effort.id.trim() === "")
+      continue;
+    const id = effort.id.trim();
+    const label = typeof effort.name === "string" && effort.name.trim() !== "" ? effort.name.trim() : id;
+    const option = { value: id, label };
+    if (typeof effort.description === "string" && effort.description.trim() !== "")
+      option.note = effort.description.trim();
+    options.push(option);
+  }
+  return options;
+}
+async function modelCandidates(host) {
+  const empty = { models: [], efforts: {}, failures: [], defaultModel: "", defaultEffort: "", source: "fallback" };
+  try {
+    const controller = serviceOf(host, "modelController");
+    if (typeof controller?.catalog !== "function")
+      return empty;
+    const catalog = await controller.catalog();
+    const record = asPlainObject(catalog);
+    if (record === undefined)
+      return empty;
+    const models = [];
+    const efforts = {};
+    if (Array.isArray(record.groups)) {
+      for (const rawGroup of record.groups) {
+        const group = asPlainObject(rawGroup);
+        if (group === undefined || typeof group.id !== "string" || group.id.trim() === "")
+          continue;
+        if (!Array.isArray(group.models))
+          continue;
+        const groupName = typeof group.name === "string" && group.name.trim() !== "" ? group.name.trim() : undefined;
+        for (const rawModel of group.models) {
+          const model = asPlainObject(rawModel);
+          if (model === undefined || typeof model.id !== "string" || model.id.trim() === "")
+            continue;
+          const value = `${group.id.trim()}/${model.id.trim()}`;
+          const label = typeof model.name === "string" && model.name.trim() !== "" ? model.name.trim() : model.id.trim();
+          const option = { value, label };
+          if (groupName !== undefined)
+            option.note = groupName;
+          models.push(option);
+          efforts[value] = effortOptionsOf(model);
+        }
+      }
+    }
+    if (models.length === 0)
+      return empty;
+    const failures = [];
+    if (Array.isArray(record.failures)) {
+      for (const rawFailure of record.failures) {
+        const failure = asPlainObject(rawFailure);
+        if (failure === undefined)
+          continue;
+        failures.push({
+          provider: typeof failure.provider === "string" ? failure.provider : "",
+          message: typeof failure.message === "string" ? failure.message : String(failure.message ?? "")
+        });
+      }
+    }
+    const selection = asPlainObject(record.default);
+    const defaultModel = selection !== undefined && typeof selection.provider === "string" && selection.provider.trim() !== "" && typeof selection.model === "string" && selection.model.trim() !== "" ? `${selection.provider.trim()}/${selection.model.trim()}` : "";
+    const defaultEffort = selection !== undefined && typeof selection.reasoningEffort === "string" ? selection.reasoningEffort : "";
+    return { models, efforts, failures, defaultModel, defaultEffort, source: "host" };
+  } catch {
+    return empty;
+  }
+}
+function presetFieldOptions(presets) {
+  const specials = [
+    {
+      value: PRESET_DEFAULT_MARK,
+      label: "按任务自动判定（auto，缺省）",
+      note: "不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。"
+    },
+    {
+      value: PRESET_HOST_MARK,
+      label: "不跟随宿主默认（default）",
+      note: "不读宿主默认档，直接按 standard 落座（与显式写 standard 等价，仅在回执里记成 default）。"
+    }
+  ];
+  const taken = new Set(specials.map((option) => option.value));
+  return [...specials, ...presets.filter((option) => !taken.has(option.value))];
+}
+function buildFields(current, template, candidates, modelState) {
+  const effortOptions = candidates.efforts[current.model] ?? [];
+  const defaultModel = modelState.defaultModel !== "" ? modelState.defaultModel : template.model;
+  const defaultEffort = modelState.defaultEffort !== "" ? modelState.defaultEffort : template.effort;
+  return [
+    {
+      name: "model",
+      kind: candidates.models.length > 0 ? "select" : "text",
+      editable: true,
+      value: current.model,
+      ...candidates.models.length > 0 ? { options: candidates.models } : {},
+      hint: defaultModel === "" ? "空＝跟随宿主全局默认" : `宿主当前默认：${defaultModel}`
+    },
+    {
+      name: "effort",
+      kind: effortOptions.length > 0 ? "select" : "text",
+      editable: true,
+      value: current.effort,
+      ...effortOptions.length > 0 ? { options: effortOptions } : {},
+      hint: defaultEffort === "" ? "空＝跟随派活 Bot；模型未钉时不生效" : `宿主当前默认：${defaultEffort}`
+    },
+    {
+      name: "permission",
+      kind: "select",
+      editable: true,
+      value: current.permission,
+      options: candidates.permissions,
+      hint: `宿主当前默认：${template.permission}`
+    },
+    {
+      name: "preset",
+      kind: "select",
+      editable: true,
+      value: current.preset,
+      options: presetFieldOptions(candidates.presets),
+      hint: `宿主当前默认：${template.preset}`
+    },
+    {
+      name: "team_mode",
+      kind: "boolean",
+      editable: true,
+      value: current.team_mode,
+      hint: template.team_mode ? "宿主当前默认：开" : "宿主当前默认：关"
+    },
+    {
+      name: "deadlineMinutes",
+      kind: "number",
+      editable: true,
+      value: current.deadlineMinutes,
+      hint: template.deadlineMinutes === "" ? "空＝按台账历史自动估" : `宿主当前默认：${template.deadlineMinutes}`
+    },
+    {
+      name: "workspace",
+      kind: "select",
+      editable: true,
+      value: current.workspace,
+      options: candidates.workspaces,
+      hint: current.workspace === "" ? "未分组：位置取下面的文件夹" : `工作区 id：${current.workspace}`
+    },
+    {
+      name: "folder",
+      kind: "text",
+      editable: true,
+      value: current.folder,
+      hint: current.workspace === "" ? "工作区选「未分组」时用这个文件夹（须是已存在的目录）" : "工作区非空时本字段不生效"
+    },
+    {
+      name: "title",
+      kind: "text",
+      editable: false,
+      value: "",
+      reason: "由每单显式给定（工具 schema 里 title 是 required），不写进 launch-options.json"
+    }
+  ];
+}
+async function readSnapshot(host, extra = {}) {
   const env = process.env;
   const home = homedir4();
   const defaults = hostSourceOf(host);
   const current = loadLaunchConfig({ env, home, host: defaults });
-  const { presets, source } = await listPresets(host);
-  return { current, template: hostInitialConfig(defaults), presets, source };
+  const template = hostInitialConfig(defaults);
+  const presetState = await listPresets(host);
+  const permissionState = permissionCandidates(host);
+  const workspaceState = workspaceCandidates(host);
+  const modelState = await modelCandidates(host);
+  const candidates = {
+    presets: presetOptionsOf(presetState.presets),
+    permissions: permissionState.options,
+    workspaces: workspaceState.options,
+    models: modelState.models,
+    efforts: modelState.efforts
+  };
+  const sources = {
+    model: modelState.source,
+    effort: modelState.source,
+    permission: permissionState.source,
+    preset: presetState.source,
+    team_mode: "host",
+    deadlineMinutes: "host",
+    workspace: workspaceState.source,
+    folder: "host"
+  };
+  const snapshot = {
+    current,
+    template,
+    fields: buildFields(current, template, candidates, modelState),
+    candidates,
+    sources,
+    failures: modelState.failures
+  };
+  if (extra.reordered === true)
+    snapshot.reordered = true;
+  return snapshot;
 }
 function sendJson(res, status, body) {
   const text = `${JSON.stringify(body, null, 2)}
@@ -2888,12 +3184,6 @@ function sendJson(res, status, body) {
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
   res.end(text);
-}
-function sendHtml(res, status, html) {
-  res.statusCode = status;
-  res.setHeader("content-type", "text/html; charset=utf-8");
-  res.setHeader("cache-control", "no-store");
-  res.end(html);
 }
 function statusOf(error) {
   if (error instanceof SessionCreateError) {
@@ -2937,35 +3227,43 @@ function readBody(req) {
     req.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
   });
 }
-function asPlainObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-function rewritePreset(text, value) {
+function rewriteFields(text, patch) {
   const lines = text.split(/\r?\n/);
-  const target = /^(\s*"preset"\s*:\s*)"[^"\r\n]*"(.*)$/;
-  const hits = [];
-  for (let index = 0;index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line.trimStart().startsWith("//"))
-      continue;
-    if (target.test(line))
-      hits.push(index);
-  }
-  if (hits.length === 1) {
+  const next = [...lines];
+  let rewroteAll = true;
+  for (const key of Object.keys(patch)) {
+    const pattern = new RegExp(`^(\\s*"${escapeRegExp(key)}"\\s*:\\s*)(.*?)(,?)\\s*$`);
+    const hits = [];
+    for (let index2 = 0;index2 < next.length; index2 += 1) {
+      const line2 = next[index2];
+      if (line2.trimStart().startsWith("//"))
+        continue;
+      if (pattern.test(line2))
+        hits.push(index2);
+    }
+    if (hits.length !== 1) {
+      rewroteAll = false;
+      break;
+    }
     const index = hits[0];
-    const line = lines[index];
-    lines[index] = line.replace(target, (_match, head, tail) => `${head}${JSON.stringify(value)}${tail}`);
-    return lines.join(`
-`);
+    const line = next[index];
+    next[index] = line.replace(pattern, (_match, head, _old, comma) => `${head}${JSON.stringify(patch[key])}${comma}`);
   }
+  if (rewroteAll)
+    return { text: next.join(`
+`), reordered: false };
   const stripped = lines.filter((line) => !line.trimStart().startsWith("//")).join(`
 `);
   const parsed = asPlainObject(JSON.parse(stripped));
   if (parsed === undefined)
     throw new SessionCreateError("config-invalid", "launch-options.json: 顶层必须是对象");
-  parsed.preset = value;
-  return `${JSON.stringify(parsed, null, 2)}
-`;
+  for (const key of Object.keys(patch))
+    parsed[key] = patch[key];
+  return { text: `${JSON.stringify(parsed, null, 2)}
+`, reordered: true };
 }
 function writeAtomic(path, text) {
   mkdirSync2(dirname5(path), { recursive: true });
@@ -2980,116 +3278,72 @@ function writeAtomic(path, text) {
     throw error;
   }
 }
-function writePreset(host, value, allowed) {
-  if (!allowed.has(value)) {
-    throw new SessionCreateError("preset-invalid", `未知的 preset：${JSON.stringify(value)}；可用值：${[...allowed].join(", ")}`);
+async function readPatch(host, body) {
+  const unknownKeys = Object.keys(body).filter((key) => !EDITABLE_FIELDS.includes(key));
+  if (unknownKeys.length > 0) {
+    throw new SessionCreateError("config-invalid", `未知字段：${unknownKeys.join(", ")}；只接受 ${EDITABLE_FIELDS.join(", ")}`);
   }
+  const patch = {};
+  for (const field of EDITABLE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(body, field))
+      continue;
+    const value = body[field];
+    if (field === "team_mode") {
+      if (typeof value !== "boolean")
+        throw new SessionCreateError("config-invalid", "launch-options.json: team_mode 必须是布尔值");
+      patch[field] = value;
+      continue;
+    }
+    if (field === "deadlineMinutes") {
+      if (value === "") {
+        patch[field] = "";
+        continue;
+      }
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+        throw new SessionCreateError("config-invalid", "launch-options.json: deadlineMinutes 必须是空串或正有限数");
+      }
+      patch[field] = value;
+      continue;
+    }
+    if (typeof value !== "string") {
+      throw new SessionCreateError("config-invalid", `launch-options.json: ${field} 必须是字符串`);
+    }
+    patch[field] = value.trim();
+  }
+  const { presets } = await listPresets(host);
+  if (typeof patch.preset === "string") {
+    const allowed = new Set([PRESET_DEFAULT_MARK, PRESET_HOST_MARK, ...presets.map((option) => option.id)]);
+    if (!allowed.has(patch.preset)) {
+      throw new SessionCreateError("config-invalid", `未知的 preset：${JSON.stringify(patch.preset)}；可用值：${[...allowed].join(", ")}`);
+    }
+  }
+  if (typeof patch.workspace === "string" && patch.workspace !== "") {
+    const { options } = workspaceCandidates(host);
+    if (!options.some((option) => option.value === patch.workspace)) {
+      throw new SessionCreateError("config-invalid", `未知的 workspace：${JSON.stringify(patch.workspace)}`);
+    }
+  }
+  if (typeof patch.folder === "string" && patch.folder !== "") {
+    if (!await isFolder(patch.folder)) {
+      throw new SessionCreateError("config-invalid", `folder 不是已存在的目录：${patch.folder}`);
+    }
+  }
+  return patch;
+}
+async function writePatch(host, patch) {
   const env = process.env;
   const home = homedir4();
   const defaults = hostSourceOf(host);
   const path = launchOptionsPath(env, home);
   const before = loadLaunchConfig({ env, home, host: defaults });
-  const next = rewritePreset(readFileSync2(path, "utf8"), value);
-  writeAtomic(path, next);
+  const expected = validateLaunchConfig({ ...before, ...patch });
+  const next = rewriteFields(readFileSync2(path, "utf8"), patch);
+  writeAtomic(path, next.text);
   const after = loadLaunchConfig({ env, home, host: defaults });
-  const expected = { ...before, preset: value };
   if (JSON.stringify(after) !== JSON.stringify(expected)) {
     throw new SessionCreateError("write-verify-failed", "写入后回读的配置与预期不一致；文件已原子替换，请检查 launch-options.json");
   }
-  return after;
-}
-function escapeHtml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function renderOptions(snapshot) {
-  const selected = snapshot.current.preset;
-  const rows = [];
-  const specials = [
-    {
-      id: PRESET_DEFAULT_MARK,
-      title: "按任务自动判定（auto，缺省）",
-      note: "不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。"
-    },
-    {
-      id: PRESET_HOST_MARK,
-      title: "不跟随宿主默认（default）",
-      note: "不读宿主默认档，直接按 standard 落座（与显式写 standard 等价，仅在回执里记成 default）。"
-    }
-  ];
-  for (const special of specials) {
-    rows.push(renderRow(special.id, special.title, special.note, selected));
-  }
-  for (const preset of snapshot.presets) {
-    if (preset.id === PRESET_DEFAULT_MARK || preset.id === PRESET_HOST_MARK)
-      continue;
-    const note = preset.description ?? (preset.broken === true ? "（宿主标记该档已损坏）" : "");
-    const title = preset.name !== undefined && preset.name !== preset.id ? `${preset.id} — ${preset.name}` : preset.id;
-    rows.push(renderRow(preset.id, title, note, selected));
-  }
-  return rows.join(`
-`);
-}
-function renderRow(id, title, note, selected) {
-  const checked = id === selected ? " checked" : "";
-  const noteHtml = note === "" ? "" : `<span class="note">${escapeHtml(note)}</span>`;
-  return `<label class="row"><input type="radio" name="preset" value="${escapeHtml(id)}"${checked}><span class="id">${escapeHtml(title)}</span>${noteHtml}</label>`;
-}
-function renderPage(snapshot) {
-  const sourceNote = snapshot.source === "host" ? "档 id 取自宿主预设注册表。" : "宿主预设注册表读不到，档 id 用随包五档兜底。";
-  return `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>派工会话默认 preset</title>
-<style>
-  :root { color-scheme: light dark; }
-  body { font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; max-width: 720px; }
-  h1 { font-size: 18px; margin: 0 0 4px; }
-  p.hint { margin: 0 0 20px; opacity: .72; }
-  form { display: block; }
-  label.row { display: block; padding: 10px 12px; border: 1px solid rgba(127,127,127,.35); border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
-  label.row:hover { border-color: rgba(90,140,255,.8); }
-  label.row input { margin-right: 8px; }
-  label.row .id { font-weight: 600; }
-  label.row .note { display: block; margin: 4px 0 0 24px; opacity: .72; font-size: 13px; }
-  button { margin-top: 14px; padding: 8px 18px; font: inherit; border-radius: 8px; border: 1px solid rgba(127,127,127,.5); cursor: pointer; }
-  #status { margin-top: 12px; min-height: 22px; }
-  .meta { margin-top: 22px; padding-top: 14px; border-top: 1px solid rgba(127,127,127,.3); opacity: .72; font-size: 13px; }
-</style>
-<h1>派工会话的默认 preset</h1>
-<p class="hint">当前默认档：<code>${escapeHtml(snapshot.current.preset)}</code>。保存只改 <code>launch-options.json</code> 的 preset 一个字段，其余字段与注释原样保留。</p>
-<form id="f" method="post" action="${PANEL_ROUTE}">
-${renderOptions(snapshot)}
-<button type="submit">保存</button>
-<div id="status" role="status" aria-live="polite"></div>
-</form>
-<div class="meta">${escapeHtml(sourceNote)}一单里显式传 preset 仍以该单为准；这里是「没显式指定时的默认」。</div>
-<script>
-(function () {
-  var form = document.getElementById('f');
-  var status = document.getElementById('status');
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    var chosen = form.querySelector('input[name="preset"]:checked');
-    if (!chosen) { status.textContent = '先选一个档。'; return; }
-    status.textContent = '保存中…';
-    fetch(form.getAttribute('action'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ preset: chosen.value })
-    }).then(function (response) {
-      return response.json().then(function (data) { return { ok: response.ok, data: data }; });
-    }).then(function (result) {
-      if (!result.ok) { status.textContent = '保存失败：' + String((result.data && result.data.error) || '未知原因'); return; }
-      status.textContent = '已保存，当前默认档：' + result.data.current.preset;
-    }).catch(function (error) {
-      status.textContent = '保存失败：' + String((error && error.message) || error);
-    });
-  });
-})();
-</script>
-</html>
-`;
+  return readSnapshot(host, { reordered: next.reordered });
 }
 async function handleRead(host, res) {
   sendJson(res, 200, await readSnapshot(host));
@@ -3118,33 +3372,12 @@ async function handleWrite(host, req, res) {
     sendJson(res, 400, { error: "请求体必须是 JSON 对象" });
     return;
   }
-  const extra = Object.keys(body).filter((key) => key !== "preset");
-  if (extra.length > 0) {
-    sendJson(res, 400, { error: `只接受 preset 一个字段，多了：${extra.join(", ")}` });
-    return;
-  }
-  const preset = body.preset;
-  if (typeof preset !== "string" || preset.trim() === "") {
-    sendJson(res, 400, { error: "preset 必须是非空字符串" });
-    return;
-  }
-  const value = preset.trim();
-  const { presets } = await listPresets(host);
-  const allowed = new Set([PRESET_DEFAULT_MARK, PRESET_HOST_MARK, ...presets.map((option) => option.id)]);
   try {
-    const current = writePreset(host, value, allowed);
-    const after = await listPresets(host);
-    sendJson(res, 200, {
-      current,
-      presets: after.presets,
-      source: after.source
-    });
+    const patch = await readPatch(host, body);
+    sendJson(res, 200, await writePatch(host, patch));
   } catch (error) {
     sendJson(res, statusOf(error), { error: reasonOf3(error) });
   }
-}
-async function handlePage(host, res) {
-  sendHtml(res, 200, renderPage(await readSnapshot(host)));
 }
 function installPanel(ctx) {
   const host = ctx ?? {};
@@ -3156,10 +3389,11 @@ function installPanel(ctx) {
       const webServer = inner?.webServer;
       if (webServer === undefined || typeof webServer.register !== "function")
         return;
-      const routes = [
-        {
+      try {
+        webServer.register?.({
           kind: "exact",
           path: PANEL_ROUTE,
+          auth: "anonymous",
           handler: async (req, res) => {
             try {
               const method = (req.method ?? "GET").toUpperCase();
@@ -3177,30 +3411,8 @@ function installPanel(ctx) {
               sendJson(res, statusOf(error), { error: reasonOf3(error) });
             }
           }
-        },
-        {
-          kind: "exact",
-          path: PANEL_PAGE_ROUTE,
-          handler: async (req, res) => {
-            try {
-              const method = (req.method ?? "GET").toUpperCase();
-              if (method !== "GET") {
-                res.setHeader("allow", "GET");
-                sendJson(res, 405, { error: `不支持的方法 ${method}` });
-                return;
-              }
-              await handlePage(host, res);
-            } catch (error) {
-              sendJson(res, statusOf(error), { error: reasonOf3(error) });
-            }
-          }
-        }
-      ];
-      for (const route of routes) {
-        try {
-          webServer.register?.({ ...route, auth: "anonymous" });
-        } catch {}
-      }
+        });
+      } catch {}
     });
   } catch {}
 }

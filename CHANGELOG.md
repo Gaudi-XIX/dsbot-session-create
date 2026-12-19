@@ -2,6 +2,16 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.16.0 · 2026-12-20
+
+**配置入口搬到插件详情页：新增客户端半边（`dist/client.js`）把 `launch-options.json` 的 8 个字段做成一张表单；持久层新增 `workspace`/`folder` 与位置默认值合并；旧 HTML 面板整族移除**
+
+- **成因**：0.14 起配置入口是宿主自渲染的 HTML 页（`GET /session-create/panel`），只能改 `preset` 一个字段；用户要的是「点进插件里就能看到、把新会话的各种参数都选一遍」。而「配置默认位置」这件事在旧实现里根本做不到：`validate()` 在 `mergeLaunchConfig()` 之前就判「`folder`/`workspace` 双空即抛」，配置里就算写了位置也轮不到它生效。
+- **改动**：`src/config.ts` 的 `LaunchConfig` 6→8（新增 `workspace`/`folder`），`DEFAULT_LAUNCH_CONFIG`、模板 JSON 与模板注释同批改；两个新字段走 `validateOptionalString`（缺省空串、写了必须是字符串），所以老用户的 6 键配置照旧可读、不会因为缺字段 fail-closed；导出 `validateLaunchConfig` 供写盘复用同一套字段口径。`src/core.ts`：`SessionOptions` 加两个位置字段；`validate()` 只保留「两个都给 → `two-placements`」，把「两个都没给 → `no-placement`」搬到 `createSessionIn` 的配置合并之后、`resolvePlacement` 之前（错误码与文案逐字不变）；`mergeLaunchConfig` 补两个合并位，定序表达成一条规则——显式参数 > 配置 `workspace` > 配置 `folder`。`src/panel.ts` 重写：快照扩成 `fields`(9 行：8 可改 + 只读 `title`)、`candidates`(preset / permission / workspace / model / effort 五组)、逐字段 `sources`(`host`/`fallback`) 与 `failures`；`rewritePreset` 泛化成 `rewriteFields`（逐字段找唯一命中行只换值，找不到就整份重排并回 `reordered: true`）；`handleWrite` 从「只收 `{preset}`」改成「收 8 字段可选子集」，六类非法值（未知字段、错类型、未知 `preset`、未知 `workspace`、`deadlineMinutes` 非正有限数、`folder` 不是已存在目录）一律 400 且一个字节都不写；旧 HTML 页整族（`renderOptions`/`renderRow`/`renderPage`/`escapeHtml`/`handlePage`/`PANEL_PAGE_ROUTE` 与 `/session-create/panel` 路由）删除。新增 `client/{types,config-form,index}.ts`：客户端只做渲染层，`GET` 拉快照、保存时一次 `POST` 脏字段，注册进 `plugins.bundle.config`（key = 裸包名）与 `plugins.row.config`（key = `<包名>#<行 id>`）两个槽位，`summary` 视图返回 `null`；宿主没有 slots / 该槽位 / `__ModuleLoader__` 时整块静默跳过。新增 `scripts/build-client.mjs`（`bun build --format=cjs` → 守卫 banner（含 `module`/`exports` 注入）→ 5 条结构断言 → `dist/client.js`），`package.json` 加 `exports["./client"]`、`dsh.client`、`files` 与 `build:client` 脚本，版本 0.15.0 → 0.16.0。
+- **边界**：候选一律来自宿主服务，拿不到就回落并在快照里如实标 `fallback`——model/effort 退成自由文本（绝不渲染空下拉），workspace 只留「未分组」（第 0 项，`value: ''`），permission 退成 `danger-full-access`，preset 退成随包五档。`title` 不进配置（工具 schema 里它是 required，给全局默认要么恒被覆盖、要么静默改掉每单标题），表单里只作只读行并写明原因。旧 6 键配置升级后不主动回写 `workspace`/`folder`：首次经表单保存任一字段时走「整份重排」路径（会丢注释，响应里 `reordered: true` 明示）。`/session-create/panel` 已移除，配置入口只有插件详情页一处。
+- **实测读数**：`bun test` = 359 pass / 0 fail / 1530 expect / 11 files（基线 `dc1c7f5` 338 pass / 1407 expect / 10 files，净增 21 例、新增 1 个测试档）；`bun run build:client`（bun 1.3.13）→ `dist/client.js` 12,682 字节，sha256 `14f57d0fe9912ae1390eaef7e11a1792545cf0abcf31f7c76b6cf0fab07b344b`（连跑两次同值）；`bun run build` → `index.js` 167,727 字节，sha256 `db8501ccc50bdf50f36c70cda2a1918c3aeca8b1b80ea6b549a4240795ee07d6`。
+- **已知残留**：① 真机 GUI（插件详情页真的渲染出表单并保存成功）未取证——本单不重启宿主，替代证据是产物在假 `__ModuleLoader__` 下真执行并导出三键、双槽注册键断言、`summary` 返回 null、三面降级不抛，以及路由/落盘/400 面的用例全绿。② `modelController.catalog()` 与 `permissionPresets.names` 在现网宿主上的实返读数未取（只能从运行中的宿主读），结构与可调用性从 asar 内正本与既有运行态代码读到。③ 客户端外部依赖 `@deepseek-ai/dsh-client-ui-primitives` 由宿主 `require` 供给；宿主缺这个包时会在 factory 执行期抛错，这是本单唯一没做守卫的降级面（design D-8 只覆盖 `__ModuleLoader__` 缺失）。
+
 ## 0.15.0 · 2026-12-17
 
 **异常结束的回执必达：非正常收尾（aborted / interrupted / error / blocked / max-tokens）当场记一条结局账，投一条 `[DISPATCH ENDED: <kind>]`**

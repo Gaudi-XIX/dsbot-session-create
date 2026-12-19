@@ -115,18 +115,31 @@ $DSH_HOME/bot/session-create/launch-options.json      # 可用 DSH_SESSION_CREAT
 | `preset` | `"auto"` | 默认 agent 预设。`"auto"`＝每次派单时取宿主当前默认档、取不到兜底 `standard`；`"default"`＝不读宿主默认档、直接按 `standard` 建；其余＝档名 |
 | `team_mode` | `false` | `true` = 每单派送都开宿主 agent-team 模式 |
 | `deadlineMinutes` | `""` | 空 = 自动（按台账历史算）；填正整数则固定为该分钟数 |
+| `workspace` | `""` | 默认工作区（id 或精确路径）。空 = 未分组（会话不加入任何工作区） |
+| `folder` | `""` | 默认文件夹，只在 `workspace` 为空时生效。两个都空 = 不提供默认位置，每单必须自己给 |
 
 优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法、`deadlineMinutes` 非正数）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
 
-#### 设置面板（preset 默认档）
+位置两个字段的定序：显式 `workspace`/`folder` > 配置 `workspace` > 配置 `folder`；显式给了任何一项就整段跳过配置。三个都没给才报 `no-placement`——判定落在配置合并之后，所以配置里的默认位置真能补上这一单没给的位置。
 
-宿主装了 `webServer` 服务时，插件顺手注册两条路由（`installPanel`，`ctx.inject(['webServer'])`）；宿主没这个服务就整块不注册，静默跳过，插件其余部分照常。
+#### 配置表单（插件详情页）
 
-- `GET /session-create/panel` —— 自包含 HTML 单列表单（不引外部资源）：选项是「按任务自动判定」（`auto`）、`default` 与各档名。保存就是改上一段那份 `launch-options.json` 的 `preset` 一个字段。
-- `GET /session-create/launch-options` —— 返回 `{ current, template, presets, source }`。
-- `POST /session-create/launch-options` —— body 只收 `{ preset }`，值必须是 `auto` / `default` / 宿主列得出来的档名；非法值或坏 body 回 `400` + `{ error }`，一个字节都不写。
+配置入口是**插件详情页里的表单**（客户端半边 `dist/client.js`），不再是宿主自渲染的 HTML 页。表单把上面 8 个字段摆成一张表：`model` / `effort` 优先是下拉（候选来自宿主模型目录，目录拿不到才退成文本输入并在旁边标注兜底），`preset` / `permission` / `workspace` 恒为下拉（拿不到时分别退成随包五档、`danger-full-access` 单档、只留「未分组」），`team_mode` 是开关，`deadlineMinutes` 是数字框，`workspace` 下拉第 0 项是「未分组」，`folder` 是文本框；`title` 是只读行（每单必带，不进这份配置）。保存一次提交改动的字段，写盘后回读校验。
 
-写盘走临时文件 + `rename` 原子替换，文件里其余字段与整行注释原样保留，写后回读校验，回读不到同样回 400。面板改的只是**默认值**：`create_session` 显式传 `preset` 时照旧压过它。GET 与 POST 是同一个 handler 按 `req.method` 分派——宿主对重复的 `(kind, path)` 直接抛错，不能注册成两条 route。
+表单的数据通道是插件自己的两条宿主路由（宿主装了 `webServer` 才注册；没有就整块静默跳过，插件其余部分照常）：
+
+- `GET /session-create/launch-options` —— 返回 `{ current, template, fields, candidates, sources, failures }`：9 行字段视图、五组候选（preset / permission / workspace / model / effort）、逐字段标注候选来自宿主还是内置兜底。
+- `POST /session-create/launch-options` —— body 是 8 个可改字段的**可选子集**；未知字段、错类型、未知 `preset`、未知 `workspace`、`deadlineMinutes` 非正有限数、`folder` 不是已存在目录、坏 body 一律 `400` + `{ error }`，一个字节都不写。
+
+写盘走临时文件 + `rename` 原子替换：逐字段按行找唯一命中行只换值，文件里其余字段与整行注释原样保留；找不到唯一命中行时整份重排（宁可丢注释也不留坏文件），并在响应里回 `reordered: true`。写后回读校验，回读不一致报 `write-verify-failed`。GET 与 POST 是同一个 handler 按 `req.method` 分派——宿主对重复的 `(kind, path)` 直接抛错，不能注册成两条 route。
+
+表单改的只是**默认值**：`create_session` 显式传参照旧压过它。客户端产物的构建与发布：
+
+```
+bun run build:client        # bun 须在 PATH，本机在 F:/Env/bun/bin
+```
+
+改任何 `client/**` 或 `scripts/build-client.mjs` 后都要重跑它，否则详情页渲染的还是旧产物；`dist/client.js` 已进 `files` 白名单，发布包不会缺件。
 
 #### 权限档
 

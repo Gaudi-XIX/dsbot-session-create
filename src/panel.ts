@@ -1,10 +1,9 @@
-// 设置面板（宿主半边）：让用户直接选「派工会话的默认 preset」。
+// 设置面板（宿主半边）：把「新会话的默认启动参数」做成一张能整份改的表单。
 //
-// 只写 `launch-options.json` 的 preset 一个字段，不新建配置文件、不动其余字段语义
-// （design.md 关键决策 5）。面板本身是一张服务端渲染的自包含 HTML＋两条 HTTP 端点：
-//   GET  /session-create/launch-options  → { current, template, presets, source }
-//   POST /session-create/launch-options  → 只收 { preset: string }，写盘后回读校验
-//   GET  /session-create/panel           → 单列表单页面，表单 POST 到上面那条
+// 表单本体在客户端半边（client/，挂在插件详情页的两个 slots 上），本文件只提供两条端点：
+//   GET  /session-create/launch-options  → PanelSnapshot（当前值 + 模板初值 + 9 行字段视图 + 候选 + sources）
+//   POST /session-create/launch-options  → 收 8 个可改字段的可选子集，写盘后回读校验，回同一份快照
+// 同级路径上的旧 HTML 页面已移除（design D-5）：配置入口只有插件详情页一处。
 //
 // 为什么 GET 与 POST 是**一条** register 而不是两条：宿主 WebServer 的「重复 (kind, path)
 // 直接抛异常」是路由契约（asar:dsh/node_modules/@deepseek-ai/dsh/docs/subsystems/web-server.zh.md
@@ -23,31 +22,84 @@ import {
   PRESET_HOST_MARK,
   hostInitialConfig,
   loadLaunchConfig,
+  validateLaunchConfig,
   type HostDefaultsSource,
   type LaunchConfig,
 } from './config'
-import { SessionCreateError, sessionCreateDir } from './core'
+import { SessionCreateError, isFolder, sessionCreateDir } from './core'
 
 export const PANEL_ROUTE = '/session-create/launch-options'
-export const PANEL_PAGE_ROUTE = '/session-create/panel'
 
 // 宿主 `agentPresets.list()` 拿不到时的已知档 id：随包五档
 // （planning-context.md:19，出处 presets/ 目录与 compositions.md:7）。
 export const FALLBACK_PRESET_IDS = ['standard', 'cordis', 'chat', 'ptc', 'minimal']
 
-// 表单只有一个字符串字段，给 64 KiB 余量；超过即 413，不把请求体读进内存。
-const BODY_LIMIT_BYTES = 64 * 1024
+// 宿主没给权限档名单时的兜底：与 DEFAULT_LAUNCH_CONFIG.permission 同一档。
+export const FALLBACK_PERMISSION = 'danger-full-access'
 
-export type PresetOption = { id: string; name?: string; description?: string; broken?: boolean }
+// 「未分组」不是魔法值：workspace 写空串，位置取 folder 那一列（design C-2）。
+export const UNGROUPED_LABEL = '未分组'
+
+// 表单能改的 8 个字段，顺序即快照里 fields 的顺序（第 9 行 title 只读，由 buildFields 追加）。
+export const EDITABLE_FIELDS = [
+  'model',
+  'effort',
+  'permission',
+  'preset',
+  'team_mode',
+  'deadlineMinutes',
+  'workspace',
+  'folder',
+] as const
+
+export type EditableField = (typeof EDITABLE_FIELDS)[number]
+export type FieldName = EditableField | 'title'
+export type FieldKind = 'text' | 'number' | 'boolean' | 'select'
+export type SourceMark = 'host' | 'fallback'
+
+export type FieldOption = { value: string; label: string; note?: string }
+
+export type FieldView = {
+  name: FieldName
+  kind: FieldKind
+  editable: boolean
+  value: string | number | boolean | ''
+  /** editable=false 时的原因，必填；editable=true 时缺省。 */
+  reason?: string
+  /** select 的候选，非空；text 的占位提示放 hint。 */
+  options?: FieldOption[]
+  hint?: string
+}
+
+export type CandidateSet = {
+  presets: FieldOption[]
+  permissions: FieldOption[]
+  /** 第 0 项恒为「未分组」（value: ''）。 */
+  workspaces: FieldOption[]
+  /** value 形如 `provider/model`；目录拿不到时是空数组（客户端据此退化成文本输入）。 */
+  models: FieldOption[]
+  /** key = `provider/model`，值是那个模型的 reasoning efforts。 */
+  efforts: Record<string, FieldOption[]>
+}
+
+/** 宿主 catalog() 的 failures[]：某个 provider 拉不到模型时逐条说明，不让整张下拉变空。 */
+export type ModelFailure = { provider: string; message: string }
 
 export type PanelSnapshot = {
   current: LaunchConfig
   /** 首次生成模板时各字段会写什么（宿主「新建会话」的当前默认；与实际落盘无关时也不写盘）。 */
   template: LaunchConfig
-  presets: PresetOption[]
-  /** 'host' ＝档 id 取自宿主注册表；'fallback' ＝拿不到，用随包五档兜底。 */
-  source: 'host' | 'fallback'
+  /** 9 行：8 个可改字段 + 只读的 title。 */
+  fields: FieldView[]
+  candidates: CandidateSet
+  /** 逐字段标注候选是宿主给的还是内置兜底。 */
+  sources: Record<EditableField, SourceMark>
+  failures: ModelFailure[]
+  /** 写入后若因找不到唯一行而整份重排，置 true。 */
+  reordered?: boolean
 }
+
+export type PresetOption = { id: string; name?: string; description?: string; broken?: boolean }
 
 type HttpRequest = {
   method?: string
@@ -76,6 +128,21 @@ type WebServerLike = {
 }
 
 type PresetRegistryLike = { list?: () => unknown }
+type PermissionRegistryLike = { names?: unknown }
+type WorkspaceRegistryLike = { list?: () => unknown }
+type ModelControllerLike = { catalog?: () => unknown }
+
+type ModelState = {
+  models: FieldOption[]
+  efforts: Record<string, FieldOption[]>
+  failures: ModelFailure[]
+  defaultModel: string
+  defaultEffort: string
+  source: SourceMark
+}
+
+// 表单只有一个字段子集，给 64 KiB 余量；超过即 413，不把请求体读进内存。
+const BODY_LIMIT_BYTES = 64 * 1024
 
 function serviceOf(host: PanelHostCtx, name: string): unknown {
   try {
@@ -95,12 +162,18 @@ function hostSourceOf(host: PanelHostCtx): HostDefaultsSource {
   } as HostDefaultsSource
 }
 
-// 与 src/config.ts:162-168 configPath 同一套解析（那边是模块私有函数，本文件不改它）；
+// 与 src/config.ts 的 configPath 同一套解析（那边是模块私有函数，本文件不改它）；
 // env 覆盖优先，否则 <sessionCreateDir>/launch-options.json。改解析口径要两边同批改。
 function launchOptionsPath(env: NodeJS.ProcessEnv, home: string): string {
   const override = env[LAUNCH_OPTIONS_ENV]?.trim()
   if (override) return override
   return join(sessionCreateDir(env, home), LAUNCH_OPTIONS_FILE)
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
 }
 
 function toPresetOption(raw: unknown): PresetOption | undefined {
@@ -114,7 +187,7 @@ function toPresetOption(raw: unknown): PresetOption | undefined {
 }
 
 // 档 id 只从宿主注册表取；拿不到/抛错/空表一律回落到随包五档，并如实标注 source。
-async function listPresets(host: PanelHostCtx): Promise<{ presets: PresetOption[]; source: 'host' | 'fallback' }> {
+async function listPresets(host: PanelHostCtx): Promise<{ presets: PresetOption[]; source: SourceMark }> {
   try {
     const registry = serviceOf(host, 'agentPresets') as PresetRegistryLike | undefined
     const listed = typeof registry?.list === 'function' ? await registry.list() : undefined
@@ -130,13 +203,287 @@ async function listPresets(host: PanelHostCtx): Promise<{ presets: PresetOption[
   return { presets: FALLBACK_PRESET_IDS.map(id => ({ id })), source: 'fallback' }
 }
 
-async function readSnapshot(host: PanelHostCtx): Promise<PanelSnapshot> {
+function presetOptionsOf(presets: PresetOption[]): FieldOption[] {
+  return presets.map((preset) => {
+    const option: FieldOption = { value: preset.id, label: preset.name ?? preset.id }
+    if (preset.description !== undefined) option.note = preset.description
+    else if (preset.broken === true) option.note = '（宿主标记该档已损坏）'
+    return option
+  })
+}
+
+// 权限档名单（src/core.ts:366 同款 `Array.isArray` 三态守卫）；拿不到回落单档并标 fallback。
+function permissionCandidates(host: PanelHostCtx): { options: FieldOption[]; source: SourceMark } {
+  try {
+    const registry = serviceOf(host, 'permissionPresets') as PermissionRegistryLike | undefined
+    const names = registry?.names
+    if (Array.isArray(names)) {
+      const values = names
+        .filter((name): name is string => typeof name === 'string' && name.trim() !== '')
+        .map(name => name.trim())
+      if (values.length > 0) {
+        return { options: values.map(value => ({ value, label: value })), source: 'host' }
+      }
+    }
+  } catch {
+    // 落到单档兜底
+  }
+  return { options: [{ value: FALLBACK_PERMISSION, label: FALLBACK_PERMISSION }], source: 'fallback' }
+}
+
+function workspaceOptionOf(raw: unknown): FieldOption | undefined {
+  const record = asPlainObject(raw)
+  if (record === undefined) return undefined
+  const id = typeof record.id === 'string' ? record.id.trim() : ''
+  if (id === '') return undefined
+  const title = typeof record.title === 'string' && record.title.trim() !== '' ? record.title.trim() : undefined
+  const path = typeof record.path === 'string' && record.path.trim() !== '' ? record.path.trim() : undefined
+  const option: FieldOption = { value: id, label: title ?? path ?? id }
+  if (path !== undefined && path !== option.label) option.note = path
+  return option
+}
+
+// 工作区候选恒含「未分组」在第 0 项：宿主没装 workspace 注册表时下拉只剩它，
+// 绝不出现空下拉（design b23 豁免格）。
+function workspaceCandidates(host: PanelHostCtx): { options: FieldOption[]; source: SourceMark } {
+  const ungrouped: FieldOption = { value: '', label: UNGROUPED_LABEL, note: '会话不加入任何工作区，位置取文件夹那一列' }
+  try {
+    const registry = serviceOf(host, 'workspaceRegistry') as WorkspaceRegistryLike | undefined
+    const listed = typeof registry?.list === 'function' ? registry.list() : undefined
+    if (Array.isArray(listed)) {
+      const options = listed
+        .map(workspaceOptionOf)
+        .filter((option): option is FieldOption => option !== undefined)
+        .filter(option => option.value !== '')
+      if (options.length > 0) return { options: [ungrouped, ...options], source: 'host' }
+    }
+  } catch {
+    // 只留「未分组」
+  }
+  return { options: [ungrouped], source: 'fallback' }
+}
+
+function effortOptionsOf(model: Record<string, unknown>): FieldOption[] {
+  const reasoning = asPlainObject(model.reasoning)
+  if (reasoning === undefined || !Array.isArray(reasoning.efforts)) return []
+  const options: FieldOption[] = []
+  for (const raw of reasoning.efforts) {
+    const effort = asPlainObject(raw)
+    if (effort === undefined || typeof effort.id !== 'string' || effort.id.trim() === '') continue
+    const id = effort.id.trim()
+    const label = typeof effort.name === 'string' && effort.name.trim() !== '' ? effort.name.trim() : id
+    const option: FieldOption = { value: id, label }
+    if (typeof effort.description === 'string' && effort.description.trim() !== '') option.note = effort.description.trim()
+    options.push(option)
+  }
+  return options
+}
+
+// 模型目录映射（design 问 2 的映射式，结构正本 dsh-api-settings-controller/src/models.ts:27-75）：
+// 候选 model = groups[].id × models[].id；effort 取该 model 的 reasoning.efforts[]。
+// 服务未装 / catalog 非函数 / 抛错 / groups 为空，一律回落空候选并标 fallback（客户端退化成文本输入）。
+async function modelCandidates(host: PanelHostCtx): Promise<ModelState> {
+  const empty: ModelState = { models: [], efforts: {}, failures: [], defaultModel: '', defaultEffort: '', source: 'fallback' }
+  try {
+    const controller = serviceOf(host, 'modelController') as ModelControllerLike | undefined
+    if (typeof controller?.catalog !== 'function') return empty
+    const catalog = await controller.catalog()
+    const record = asPlainObject(catalog)
+    if (record === undefined) return empty
+    const models: FieldOption[] = []
+    const efforts: Record<string, FieldOption[]> = {}
+    if (Array.isArray(record.groups)) {
+      for (const rawGroup of record.groups) {
+        const group = asPlainObject(rawGroup)
+        if (group === undefined || typeof group.id !== 'string' || group.id.trim() === '') continue
+        if (!Array.isArray(group.models)) continue
+        const groupName = typeof group.name === 'string' && group.name.trim() !== '' ? group.name.trim() : undefined
+        for (const rawModel of group.models) {
+          const model = asPlainObject(rawModel)
+          if (model === undefined || typeof model.id !== 'string' || model.id.trim() === '') continue
+          const value = `${group.id.trim()}/${model.id.trim()}`
+          const label = typeof model.name === 'string' && model.name.trim() !== '' ? model.name.trim() : model.id.trim()
+          const option: FieldOption = { value, label }
+          if (groupName !== undefined) option.note = groupName
+          models.push(option)
+          efforts[value] = effortOptionsOf(model)
+        }
+      }
+    }
+    if (models.length === 0) return empty
+    const failures: ModelFailure[] = []
+    if (Array.isArray(record.failures)) {
+      for (const rawFailure of record.failures) {
+        const failure = asPlainObject(rawFailure)
+        if (failure === undefined) continue
+        failures.push({
+          provider: typeof failure.provider === 'string' ? failure.provider : '',
+          message: typeof failure.message === 'string' ? failure.message : String(failure.message ?? ''),
+        })
+      }
+    }
+    const selection = asPlainObject(record.default)
+    const defaultModel = selection !== undefined
+      && typeof selection.provider === 'string' && selection.provider.trim() !== ''
+      && typeof selection.model === 'string' && selection.model.trim() !== ''
+      ? `${selection.provider.trim()}/${selection.model.trim()}`
+      : ''
+    const defaultEffort = selection !== undefined && typeof selection.reasoningEffort === 'string'
+      ? selection.reasoningEffort
+      : ''
+    return { models, efforts, failures, defaultModel, defaultEffort, source: 'host' }
+  } catch {
+    return empty
+  }
+}
+
+function presetFieldOptions(presets: FieldOption[]): FieldOption[] {
+  const specials: FieldOption[] = [
+    {
+      value: PRESET_DEFAULT_MARK,
+      label: '按任务自动判定（auto，缺省）',
+      note: '不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。',
+    },
+    {
+      value: PRESET_HOST_MARK,
+      label: '不跟随宿主默认（default）',
+      note: '不读宿主默认档，直接按 standard 落座（与显式写 standard 等价，仅在回执里记成 default）。',
+    },
+  ]
+  const taken = new Set(specials.map(option => option.value))
+  return [...specials, ...presets.filter(option => !taken.has(option.value))]
+}
+
+function buildFields(
+  current: LaunchConfig,
+  template: LaunchConfig,
+  candidates: CandidateSet,
+  modelState: ModelState,
+): FieldView[] {
+  const effortOptions = candidates.efforts[current.model] ?? []
+  // 模型/强度的「宿主当前默认」按 design 问 2 取 catalog().default；目录拿不到时才回落 template。
+  const defaultModel = modelState.defaultModel !== '' ? modelState.defaultModel : template.model
+  const defaultEffort = modelState.defaultEffort !== '' ? modelState.defaultEffort : template.effort
+  return [
+    {
+      name: 'model',
+      kind: candidates.models.length > 0 ? 'select' : 'text',
+      editable: true,
+      value: current.model,
+      ...(candidates.models.length > 0 ? { options: candidates.models } : {}),
+      hint: defaultModel === ''
+        ? '空＝跟随宿主全局默认'
+        : `宿主当前默认：${defaultModel}`,
+    },
+    {
+      name: 'effort',
+      kind: effortOptions.length > 0 ? 'select' : 'text',
+      editable: true,
+      value: current.effort,
+      ...(effortOptions.length > 0 ? { options: effortOptions } : {}),
+      hint: defaultEffort === ''
+        ? '空＝跟随派活 Bot；模型未钉时不生效'
+        : `宿主当前默认：${defaultEffort}`,
+    },
+    {
+      name: 'permission',
+      kind: 'select',
+      editable: true,
+      value: current.permission,
+      options: candidates.permissions,
+      hint: `宿主当前默认：${template.permission}`,
+    },
+    {
+      name: 'preset',
+      kind: 'select',
+      editable: true,
+      value: current.preset,
+      options: presetFieldOptions(candidates.presets),
+      hint: `宿主当前默认：${template.preset}`,
+    },
+    {
+      name: 'team_mode',
+      kind: 'boolean',
+      editable: true,
+      value: current.team_mode,
+      hint: template.team_mode ? '宿主当前默认：开' : '宿主当前默认：关',
+    },
+    {
+      name: 'deadlineMinutes',
+      kind: 'number',
+      editable: true,
+      value: current.deadlineMinutes,
+      hint: template.deadlineMinutes === ''
+        ? '空＝按台账历史自动估'
+        : `宿主当前默认：${template.deadlineMinutes}`,
+    },
+    {
+      name: 'workspace',
+      kind: 'select',
+      editable: true,
+      value: current.workspace,
+      options: candidates.workspaces,
+      hint: current.workspace === ''
+        ? '未分组：位置取下面的文件夹'
+        : `工作区 id：${current.workspace}`,
+    },
+    {
+      name: 'folder',
+      kind: 'text',
+      editable: true,
+      value: current.folder,
+      hint: current.workspace === ''
+        ? '工作区选「未分组」时用这个文件夹（须是已存在的目录）'
+        : '工作区非空时本字段不生效',
+    },
+    {
+      name: 'title',
+      kind: 'text',
+      editable: false,
+      value: '',
+      reason: '由每单显式给定（工具 schema 里 title 是 required），不写进 launch-options.json',
+    },
+  ]
+}
+
+async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } = {}): Promise<PanelSnapshot> {
   const env = process.env
   const home = homedir()
   const defaults = hostSourceOf(host)
   const current = loadLaunchConfig({ env, home, host: defaults })
-  const { presets, source } = await listPresets(host)
-  return { current, template: hostInitialConfig(defaults), presets, source }
+  const template = hostInitialConfig(defaults)
+  const presetState = await listPresets(host)
+  const permissionState = permissionCandidates(host)
+  const workspaceState = workspaceCandidates(host)
+  const modelState = await modelCandidates(host)
+  const candidates: CandidateSet = {
+    presets: presetOptionsOf(presetState.presets),
+    permissions: permissionState.options,
+    workspaces: workspaceState.options,
+    models: modelState.models,
+    efforts: modelState.efforts,
+  }
+  const sources: Record<EditableField, SourceMark> = {
+    model: modelState.source,
+    effort: modelState.source,
+    permission: permissionState.source,
+    preset: presetState.source,
+    team_mode: 'host',
+    deadlineMinutes: 'host',
+    workspace: workspaceState.source,
+    // folder 是纯文本框：它不查任何宿主注册表，所以永远是 host（工作区注册表缺失只影响 workspace 那一列）。
+    folder: 'host',
+  }
+  const snapshot: PanelSnapshot = {
+    current,
+    template,
+    fields: buildFields(current, template, candidates, modelState),
+    candidates,
+    sources,
+    failures: modelState.failures,
+  }
+  if (extra.reordered === true) snapshot.reordered = true
+  return snapshot
 }
 
 function sendJson(res: HttpResponse, status: number, body: unknown): void {
@@ -145,13 +492,6 @@ function sendJson(res: HttpResponse, status: number, body: unknown): void {
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
   res.end(text)
-}
-
-function sendHtml(res: HttpResponse, status: number, html: string): void {
-  res.statusCode = status
-  res.setHeader('content-type', 'text/html; charset=utf-8')
-  res.setHeader('cache-control', 'no-store')
-  res.end(html)
 }
 
 function statusOf(error: unknown): number {
@@ -195,37 +535,43 @@ function readBody(req: HttpRequest): Promise<string> {
   })
 }
 
-function asPlainObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-// 只改 preset 的值，保留整行注释与字段顺序，也不做重排——用户在文件里写下的注释与排布
-// 是他们的东西，面板没有理由抹掉。找不到唯一一行时（手写文件压成一行、键名带转义）
-// 退化成整体重排：宁可丢注释也不留一份坏文件。
-function rewritePreset(text: string, value: string): string {
+// 逐字段按行找**唯一**命中行、只换值：保留整行注释与字段顺序，不做重排——
+// 用户在文件里写下的注释与排布是他们的东西，表单没有理由抹掉。
+// 任一字段找不到唯一命中行时（手写文件压成一行、键名带转义）退化成整体重排：
+// 宁可丢注释也不留一份坏文件，并在响应里 reordered:true 明示。
+function rewriteFields(text: string, patch: Record<string, unknown>): { text: string; reordered: boolean } {
   const lines = text.split(/\r?\n/)
-  const target = /^(\s*"preset"\s*:\s*)"[^"\r\n]*"(.*)$/
-  const hits: number[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] as string
-    if (line.trimStart().startsWith('//')) continue
-    if (target.test(line)) hits.push(index)
-  }
-  if (hits.length === 1) {
+  const next = [...lines]
+  let rewroteAll = true
+  for (const key of Object.keys(patch)) {
+    const pattern = new RegExp(`^(\\s*"${escapeRegExp(key)}"\\s*:\\s*)(.*?)(,?)\\s*$`)
+    const hits: number[] = []
+    for (let index = 0; index < next.length; index += 1) {
+      const line = next[index] as string
+      if (line.trimStart().startsWith('//')) continue
+      if (pattern.test(line)) hits.push(index)
+    }
+    if (hits.length !== 1) {
+      rewroteAll = false
+      break
+    }
     const index = hits[0] as number
-    const line = lines[index] as string
-    lines[index] = line.replace(target, (_match, head: string, tail: string) => `${head}${JSON.stringify(value)}${tail}`)
-    return lines.join('\n')
+    const line = next[index] as string
+    next[index] = line.replace(pattern, (_match, head: string, _old: string, comma: string) =>
+      `${head}${JSON.stringify(patch[key])}${comma}`)
   }
+  if (rewroteAll) return { text: next.join('\n'), reordered: false }
   const stripped = lines
     .filter(line => !line.trimStart().startsWith('//'))
     .join('\n')
   const parsed = asPlainObject(JSON.parse(stripped))
   if (parsed === undefined) throw new SessionCreateError('config-invalid', 'launch-options.json: 顶层必须是对象')
-  parsed.preset = value
-  return `${JSON.stringify(parsed, null, 2)}\n`
+  for (const key of Object.keys(patch)) parsed[key] = patch[key]
+  return { text: `${JSON.stringify(parsed, null, 2)}\n`, reordered: true }
 }
 
 // 原子替换：先写同目录 `<path>.<pid>.tmp` 再 rename（照 src/outbox.ts:12-13 的既有口径）。
@@ -245,133 +591,84 @@ function writeAtomic(path: string, text: string): void {
   }
 }
 
-// 写 preset 并回读校验：只该 preset 变，其余字段逐字段相同才算写成功。
-function writePreset(host: PanelHostCtx, value: string, allowed: Set<string>): LaunchConfig {
-  if (!allowed.has(value)) {
+// 请求体 → 字段子集。所有 400 面都在这里：未知字段、错类型、未知 preset、未知 workspace、
+// deadlineMinutes 非正有限数、folder 不是已存在目录——一律在写盘之前拒绝，一个字节都不写。
+async function readPatch(host: PanelHostCtx, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const unknownKeys = Object.keys(body).filter(key => !(EDITABLE_FIELDS as readonly string[]).includes(key))
+  if (unknownKeys.length > 0) {
     throw new SessionCreateError(
-      'preset-invalid',
-      `未知的 preset：${JSON.stringify(value)}；可用值：${[...allowed].join(', ')}`,
+      'config-invalid',
+      `未知字段：${unknownKeys.join(', ')}；只接受 ${EDITABLE_FIELDS.join(', ')}`,
     )
   }
+  const patch: Record<string, unknown> = {}
+  for (const field of EDITABLE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue
+    const value = body[field]
+    if (field === 'team_mode') {
+      if (typeof value !== 'boolean') throw new SessionCreateError('config-invalid', 'launch-options.json: team_mode 必须是布尔值')
+      patch[field] = value
+      continue
+    }
+    if (field === 'deadlineMinutes') {
+      if (value === '') {
+        patch[field] = ''
+        continue
+      }
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        throw new SessionCreateError('config-invalid', 'launch-options.json: deadlineMinutes 必须是空串或正有限数')
+      }
+      patch[field] = value
+      continue
+    }
+    if (typeof value !== 'string') {
+      throw new SessionCreateError('config-invalid', `launch-options.json: ${field} 必须是字符串`)
+    }
+    patch[field] = value.trim()
+  }
+  const { presets } = await listPresets(host)
+  if (typeof patch.preset === 'string') {
+    const allowed = new Set<string>([PRESET_DEFAULT_MARK, PRESET_HOST_MARK, ...presets.map(option => option.id)])
+    if (!allowed.has(patch.preset)) {
+      throw new SessionCreateError(
+        'config-invalid',
+        `未知的 preset：${JSON.stringify(patch.preset)}；可用值：${[...allowed].join(', ')}`,
+      )
+    }
+  }
+  if (typeof patch.workspace === 'string' && patch.workspace !== '') {
+    const { options } = workspaceCandidates(host)
+    if (!options.some(option => option.value === patch.workspace)) {
+      throw new SessionCreateError('config-invalid', `未知的 workspace：${JSON.stringify(patch.workspace)}`)
+    }
+  }
+  if (typeof patch.folder === 'string' && patch.folder !== '') {
+    if (!(await isFolder(patch.folder))) {
+      throw new SessionCreateError('config-invalid', `folder 不是已存在的目录：${patch.folder}`)
+    }
+  }
+  return patch
+}
+
+// 写字段并回读校验：expected = 写前配置 + 本单字段子集，回读后逐字段全等才算写成功。
+async function writePatch(host: PanelHostCtx, patch: Record<string, unknown>): Promise<PanelSnapshot> {
   const env = process.env
   const home = homedir()
   const defaults = hostSourceOf(host)
   const path = launchOptionsPath(env, home)
   // 先读一遍：顺带在建模板（文件不存在时）、并让坏配置在这里 fail-closed，一个字节都不写。
   const before = loadLaunchConfig({ env, home, host: defaults })
-  const next = rewritePreset(readFileSync(path, 'utf8'), value)
-  writeAtomic(path, next)
+  const expected = validateLaunchConfig({ ...before, ...patch })
+  const next = rewriteFields(readFileSync(path, 'utf8'), patch)
+  writeAtomic(path, next.text)
   const after = loadLaunchConfig({ env, home, host: defaults })
-  const expected: LaunchConfig = { ...before, preset: value }
   if (JSON.stringify(after) !== JSON.stringify(expected)) {
     throw new SessionCreateError(
       'write-verify-failed',
       '写入后回读的配置与预期不一致；文件已原子替换，请检查 launch-options.json',
     )
   }
-  return after
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
-
-function renderOptions(snapshot: PanelSnapshot): string {
-  const selected = snapshot.current.preset
-  const rows: string[] = []
-  const specials: { id: string; title: string; note: string }[] = [
-    {
-      id: PRESET_DEFAULT_MARK,
-      title: '按任务自动判定（auto，缺省）',
-      note: '不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。',
-    },
-    {
-      id: PRESET_HOST_MARK,
-      title: '不跟随宿主默认（default）',
-      note: '不读宿主默认档，直接按 standard 落座（与显式写 standard 等价，仅在回执里记成 default）。',
-    },
-  ]
-  for (const special of specials) {
-    rows.push(renderRow(special.id, special.title, special.note, selected))
-  }
-  for (const preset of snapshot.presets) {
-    if (preset.id === PRESET_DEFAULT_MARK || preset.id === PRESET_HOST_MARK) continue
-    const note = preset.description ?? (preset.broken === true ? '（宿主标记该档已损坏）' : '')
-    const title = preset.name !== undefined && preset.name !== preset.id ? `${preset.id} — ${preset.name}` : preset.id
-    rows.push(renderRow(preset.id, title, note, selected))
-  }
-  return rows.join('\n')
-}
-
-function renderRow(id: string, title: string, note: string, selected: string): string {
-  const checked = id === selected ? ' checked' : ''
-  const noteHtml = note === '' ? '' : `<span class="note">${escapeHtml(note)}</span>`
-  return `<label class="row"><input type="radio" name="preset" value="${escapeHtml(id)}"${checked}><span class="id">${escapeHtml(title)}</span>${noteHtml}</label>`
-}
-
-function renderPage(snapshot: PanelSnapshot): string {
-  const sourceNote = snapshot.source === 'host'
-    ? '档 id 取自宿主预设注册表。'
-    : '宿主预设注册表读不到，档 id 用随包五档兜底。'
-  return `<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>派工会话默认 preset</title>
-<style>
-  :root { color-scheme: light dark; }
-  body { font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; max-width: 720px; }
-  h1 { font-size: 18px; margin: 0 0 4px; }
-  p.hint { margin: 0 0 20px; opacity: .72; }
-  form { display: block; }
-  label.row { display: block; padding: 10px 12px; border: 1px solid rgba(127,127,127,.35); border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
-  label.row:hover { border-color: rgba(90,140,255,.8); }
-  label.row input { margin-right: 8px; }
-  label.row .id { font-weight: 600; }
-  label.row .note { display: block; margin: 4px 0 0 24px; opacity: .72; font-size: 13px; }
-  button { margin-top: 14px; padding: 8px 18px; font: inherit; border-radius: 8px; border: 1px solid rgba(127,127,127,.5); cursor: pointer; }
-  #status { margin-top: 12px; min-height: 22px; }
-  .meta { margin-top: 22px; padding-top: 14px; border-top: 1px solid rgba(127,127,127,.3); opacity: .72; font-size: 13px; }
-</style>
-<h1>派工会话的默认 preset</h1>
-<p class="hint">当前默认档：<code>${escapeHtml(snapshot.current.preset)}</code>。保存只改 <code>launch-options.json</code> 的 preset 一个字段，其余字段与注释原样保留。</p>
-<form id="f" method="post" action="${PANEL_ROUTE}">
-${renderOptions(snapshot)}
-<button type="submit">保存</button>
-<div id="status" role="status" aria-live="polite"></div>
-</form>
-<div class="meta">${escapeHtml(sourceNote)}一单里显式传 preset 仍以该单为准；这里是「没显式指定时的默认」。</div>
-<script>
-(function () {
-  var form = document.getElementById('f');
-  var status = document.getElementById('status');
-  form.addEventListener('submit', function (event) {
-    event.preventDefault();
-    var chosen = form.querySelector('input[name="preset"]:checked');
-    if (!chosen) { status.textContent = '先选一个档。'; return; }
-    status.textContent = '保存中…';
-    fetch(form.getAttribute('action'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ preset: chosen.value })
-    }).then(function (response) {
-      return response.json().then(function (data) { return { ok: response.ok, data: data }; });
-    }).then(function (result) {
-      if (!result.ok) { status.textContent = '保存失败：' + String((result.data && result.data.error) || '未知原因'); return; }
-      status.textContent = '已保存，当前默认档：' + result.data.current.preset;
-    }).catch(function (error) {
-      status.textContent = '保存失败：' + String((error && error.message) || error);
-    });
-  });
-})();
-</script>
-</html>
-`
+  return readSnapshot(host, { reordered: next.reordered })
 }
 
 async function handleRead(host: PanelHostCtx, res: HttpResponse): Promise<void> {
@@ -402,34 +699,12 @@ async function handleWrite(host: PanelHostCtx, req: HttpRequest, res: HttpRespon
     sendJson(res, 400, { error: '请求体必须是 JSON 对象' })
     return
   }
-  const extra = Object.keys(body).filter(key => key !== 'preset')
-  if (extra.length > 0) {
-    sendJson(res, 400, { error: `只接受 preset 一个字段，多了：${extra.join(', ')}` })
-    return
-  }
-  const preset = body.preset
-  if (typeof preset !== 'string' || preset.trim() === '') {
-    sendJson(res, 400, { error: 'preset 必须是非空字符串' })
-    return
-  }
-  const value = preset.trim()
-  const { presets } = await listPresets(host)
-  const allowed = new Set<string>([PRESET_DEFAULT_MARK, PRESET_HOST_MARK, ...presets.map(option => option.id)])
   try {
-    const current = writePreset(host, value, allowed)
-    const after = await listPresets(host)
-    sendJson(res, 200, {
-      current,
-      presets: after.presets,
-      source: after.source,
-    })
+    const patch = await readPatch(host, body)
+    sendJson(res, 200, await writePatch(host, patch))
   } catch (error) {
     sendJson(res, statusOf(error), { error: reasonOf(error) })
   }
-}
-
-async function handlePage(host: PanelHostCtx, res: HttpResponse): Promise<void> {
-  sendHtml(res, 200, renderPage(await readSnapshot(host)))
 }
 
 /**
@@ -444,13 +719,13 @@ export function installPanel(ctx: unknown): void {
     inject.call(host, ['webServer'], (inner: unknown) => {
       const webServer = (inner as { webServer?: WebServerLike } | undefined)?.webServer
       if (webServer === undefined || typeof webServer.register !== 'function') return
-      // 首页与 JSON 端点都按匿名准入：面板是给人用浏览器直接打开的，没有凭据也打得开。
-      // Connection 仍对匿名路由检查来源；能写的东西只有 preset 一个值，不含凭据与路径。
-      // 重复 (kind, path) 会抛（同一插件被加载两次），逐条吞掉即可：路由是幂等的。
-      const routes: { kind: 'exact'; path: string; handler: (req: HttpRequest, res: HttpResponse) => void | Promise<void> }[] = [
-        {
+      // 端点按匿名准入：表单是给人用的，没有凭据也打得开。能写的东西只有配置里那 8 个字段，
+      // 不含凭据与路径。重复 (kind, path) 会抛（同一插件被加载两次），吞掉即可：路由是幂等的。
+      try {
+        webServer.register?.({
           kind: 'exact',
           path: PANEL_ROUTE,
+          auth: 'anonymous',
           handler: async (req, res) => {
             try {
               const method = (req.method ?? 'GET').toUpperCase()
@@ -468,31 +743,9 @@ export function installPanel(ctx: unknown): void {
               sendJson(res, statusOf(error), { error: reasonOf(error) })
             }
           },
-        },
-        {
-          kind: 'exact',
-          path: PANEL_PAGE_ROUTE,
-          handler: async (req, res) => {
-            try {
-              const method = (req.method ?? 'GET').toUpperCase()
-              if (method !== 'GET') {
-                res.setHeader('allow', 'GET')
-                sendJson(res, 405, { error: `不支持的方法 ${method}` })
-                return
-              }
-              await handlePage(host, res)
-            } catch (error) {
-              sendJson(res, statusOf(error), { error: reasonOf(error) })
-            }
-          },
-        },
-      ]
-      for (const route of routes) {
-        try {
-          webServer.register?.({ ...route, auth: 'anonymous' })
-        } catch {
-          // 同路径已有人注册（插件被加载两次／宿主版本换了路由契约）：丢掉这一条，不影响另一条。
-        }
+        })
+      } catch {
+        // 同路径已有人注册（插件被加载两次／宿主版本换了路由契约）：跳过，不影响插件其余部分。
       }
     })
   } catch {
