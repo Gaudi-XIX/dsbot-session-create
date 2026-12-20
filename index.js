@@ -5,13 +5,13 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdir as mkdir3, readFile as readFile3, rename as rename3, writeFile as writeFile3 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { dirname as dirname4, join as join4 } from "node:path";
+import { dirname as dirname5, join as join4 } from "node:path";
 
 // src/core.ts
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir as mkdir2, readFile as readFile2, rename as rename2, stat, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname3, join as join3 } from "node:path";
+import { dirname as dirname4, join as join3 } from "node:path";
 
 // src/outbox.ts
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -29,8 +29,8 @@ function kindOf(entry) {
 function deadlineIdOf(sessionId) {
   return `${sessionId}@deadline`;
 }
-function receiptIdOf(sessionId, headSeq) {
-  return `${sessionId}@${headSeq}`;
+function receiptIdOf(sessionId, terminalKey) {
+  return `${sessionId}@${terminalKey}`;
 }
 function defaultOutboxPath(env, home, ledgerPath) {
   const override = (env[RECEIPT_OUTBOX_ENV] ?? "").trim();
@@ -342,6 +342,80 @@ function loadLaunchConfig(options = {}) {
   }
   return validateLaunchConfig(parsed);
 }
+var PROGRESS_CONFIG_FILE = "progress-config.json";
+var DEFAULT_PROGRESS_CONFIG = {
+  scanMinutes: 30,
+  idleMinutes: 30,
+  stallMinutes: 60,
+  inquiryCooldownMinutes: 60,
+  inquiryMaxPerSession: 2,
+  summaryCooldownMinutes: 60,
+  summaryEnabled: true,
+  summaryListLimit: 5
+};
+var PROGRESS_CONFIG_KEYS = [
+  "scanMinutes",
+  "idleMinutes",
+  "stallMinutes",
+  "inquiryCooldownMinutes",
+  "inquiryMaxPerSession",
+  "summaryCooldownMinutes",
+  "summaryEnabled",
+  "summaryListLimit"
+];
+function positiveInteger(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : undefined;
+}
+function validateProgressConfig(value) {
+  const fallback = { disabled: true, config: { ...DEFAULT_PROGRESS_CONFIG } };
+  if (!isPlainObject(value))
+    return { ...fallback, reason: "progress-config.json: 顶层必须是对象" };
+  for (const key of Object.keys(value)) {
+    if (!PROGRESS_CONFIG_KEYS.includes(key)) {
+      return { ...fallback, reason: `progress-config.json: 未知字段 ${key}` };
+    }
+  }
+  const config = { ...DEFAULT_PROGRESS_CONFIG };
+  for (const key of PROGRESS_CONFIG_KEYS) {
+    if (value[key] === undefined)
+      continue;
+    if (key === "summaryEnabled") {
+      if (typeof value[key] !== "boolean")
+        return { ...fallback, reason: "progress-config.json: summaryEnabled 必须是布尔值" };
+      config.summaryEnabled = value[key];
+      continue;
+    }
+    const parsed = positiveInteger(value[key]);
+    if (parsed === undefined)
+      return { ...fallback, reason: `progress-config.json: ${key} 必须是正整数` };
+    config[key] = parsed;
+  }
+  if (config.summaryListLimit > 20) {
+    return { ...fallback, reason: "progress-config.json: summaryListLimit 必须是 1–20 的整数" };
+  }
+  return { disabled: false, config };
+}
+function loadProgressConfig(path, log) {
+  const defaults = { disabled: false, config: { ...DEFAULT_PROGRESS_CONFIG } };
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    const code = error?.code;
+    if (code !== "ENOENT")
+      log?.(`progress-config.json 读不出来，进度问询按全默认继续: ${error.message}`);
+    return defaults;
+  }
+  if (text.trim() === "")
+    return defaults;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    return { disabled: true, reason: `progress-config.json 不是合法 JSON: ${error.message}`, config: { ...DEFAULT_PROGRESS_CONFIG } };
+  }
+  return validateProgressConfig(parsed);
+}
 
 // src/preset-surface.ts
 var SURFACE_MODULES = {
@@ -515,6 +589,439 @@ function declaredModulesOfYaml(text) {
 }
 function declaredNamesOf(doc) {
   return (doc.plugins ?? []).map((plugin) => plugin.name ?? plugin.id ?? "").filter((name) => name !== "");
+}
+
+// src/progress-inquiry.ts
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname as dirname3 } from "node:path";
+var PROGRESS_STATE_FILE = "progress-inquiry.json";
+var PROGRESS_STATE_VERSION = 1;
+var PROGRESS_MAX_SESSIONS = 500;
+var MINUTE_MS = 60000;
+function emptyProgressState() {
+  return { version: PROGRESS_STATE_VERSION, sessions: {}, batches: {} };
+}
+var nodeProgressStateIo = {
+  readText: (path) => {
+    try {
+      return readFileSync2(path, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT")
+        return;
+      throw error;
+    }
+  },
+  writeText: (path, text) => {
+    mkdirSync2(dirname3(path), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync2(tmp, text, "utf8");
+    renameSync(tmp, path);
+  }
+};
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+function normalizeProgressState(parsed) {
+  const state = emptyProgressState();
+  if (typeof parsed !== "object" || parsed === null)
+    return state;
+  const raw = parsed;
+  if (typeof raw.sessions === "object" && raw.sessions !== null && !Array.isArray(raw.sessions)) {
+    for (const [sessionId, value] of Object.entries(raw.sessions)) {
+      if (sessionId === "" || typeof value !== "object" || value === null || Array.isArray(value))
+        continue;
+      const entry = value;
+      const firstSeenAt = finiteNumber(entry.firstSeenAt);
+      const session = { firstSeenAt: firstSeenAt ?? 0 };
+      const lastSeq = finiteNumber(entry.lastSeq);
+      if (lastSeq !== undefined)
+        session.lastSeq = lastSeq;
+      const lastSeqChangeAt = finiteNumber(entry.lastSeqChangeAt);
+      if (lastSeqChangeAt !== undefined)
+        session.lastSeqChangeAt = lastSeqChangeAt;
+      const inquiryCount = finiteNumber(entry.inquiryCount);
+      if (inquiryCount !== undefined)
+        session.inquiryCount = inquiryCount;
+      const lastInquiryAt = finiteNumber(entry.lastInquiryAt);
+      if (lastInquiryAt !== undefined)
+        session.lastInquiryAt = lastInquiryAt;
+      const stuckNotifiedAt = finiteNumber(entry.stuckNotifiedAt);
+      if (stuckNotifiedAt !== undefined)
+        session.stuckNotifiedAt = stuckNotifiedAt;
+      const settledAt = finiteNumber(entry.settledAt);
+      if (settledAt !== undefined)
+        session.settledAt = settledAt;
+      state.sessions[sessionId] = session;
+    }
+  }
+  if (typeof raw.batches === "object" && raw.batches !== null && !Array.isArray(raw.batches)) {
+    for (const [key, value] of Object.entries(raw.batches)) {
+      if (key === "" || typeof value !== "object" || value === null || Array.isArray(value))
+        continue;
+      const entry = value;
+      const baselineN = finiteNumber(entry.baselineN);
+      const maxN = finiteNumber(entry.maxN);
+      const baselineAt = finiteNumber(entry.baselineAt);
+      if (baselineN === undefined || maxN === undefined || baselineAt === undefined)
+        continue;
+      const tiersSent = Array.isArray(entry.tiersSent) ? entry.tiersSent.map((item) => finiteNumber(item)).filter((item) => item !== undefined) : [];
+      const batch = {
+        baselineN,
+        maxN,
+        baselineAt,
+        tiersSent,
+        summaryCount: finiteNumber(entry.summaryCount) ?? 0
+      };
+      const lastSummaryAt = finiteNumber(entry.lastSummaryAt);
+      if (lastSummaryAt !== undefined)
+        batch.lastSummaryAt = lastSummaryAt;
+      state.batches[key] = batch;
+    }
+  }
+  return state;
+}
+function readProgressState(path, options = {}) {
+  const io = options.io ?? nodeProgressStateIo;
+  let text;
+  try {
+    text = io.readText(path);
+  } catch (error) {
+    options.log?.(`the progress state file could not be read, so this scan starts from an empty state (${error.message}).`);
+    return emptyProgressState();
+  }
+  if (text === undefined || text.trim() === "")
+    return emptyProgressState();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    options.log?.(`the progress state file is not valid JSON, so this scan starts from an empty state (${error.message}).`);
+    return emptyProgressState();
+  }
+  return normalizeProgressState(parsed);
+}
+function sortedProgressState(state) {
+  const sessions = {};
+  for (const sessionId of Object.keys(state.sessions).sort())
+    sessions[sessionId] = state.sessions[sessionId];
+  const batches = {};
+  for (const key of Object.keys(state.batches).sort())
+    batches[key] = state.batches[key];
+  return { version: state.version, sessions, batches };
+}
+function serializeProgressState(state) {
+  return `${JSON.stringify(sortedProgressState(state), null, 2)}
+`;
+}
+function writeProgressState(path, state, options = {}) {
+  const io = options.io ?? nodeProgressStateIo;
+  if (Object.keys(state.sessions).length === 0 && Object.keys(state.batches).length === 0)
+    return false;
+  const text = serializeProgressState(state);
+  let current;
+  try {
+    current = io.readText(path);
+  } catch {
+    current = undefined;
+  }
+  if (current === text)
+    return false;
+  try {
+    io.writeText(path, text);
+    return true;
+  } catch (error) {
+    options.log?.(`the progress state file could not be written (${error.message}).`);
+    return false;
+  }
+}
+function pruneProgressState(state, options) {
+  const live = new Set(options.liveSessionIds);
+  const sessions = {};
+  for (const [sessionId, entry] of Object.entries(state.sessions)) {
+    if (!live.has(sessionId) && typeof entry.settledAt === "number")
+      continue;
+    sessions[sessionId] = entry;
+  }
+  const ids = Object.keys(sessions);
+  if (ids.length > PROGRESS_MAX_SESSIONS) {
+    const oldest = ids.sort((a, b) => sessions[a].firstSeenAt - sessions[b].firstSeenAt || a.localeCompare(b)).slice(0, ids.length - PROGRESS_MAX_SESSIONS);
+    for (const sessionId of oldest)
+      delete sessions[sessionId];
+  }
+  const batches = {};
+  for (const [key, entry] of Object.entries(state.batches)) {
+    if ((options.remainingByBatch[key] ?? 0) === 0)
+      continue;
+    batches[key] = entry;
+  }
+  return { version: state.version, sessions, batches };
+}
+function tierThresholds(n) {
+  const size = Math.floor(n);
+  if (!Number.isFinite(size) || size < 1)
+    return [];
+  const thresholds = [];
+  for (let k = 1;; k += 1) {
+    const threshold = Math.floor(size / 2 ** k);
+    if (threshold < 1)
+      return thresholds;
+    thresholds.push(threshold);
+  }
+}
+function tierCap(n) {
+  const size = Math.floor(n);
+  if (!Number.isFinite(size) || size < 1)
+    return 0;
+  return Math.ceil(Math.log2(size));
+}
+function receiptClosedFor(sessionId, receipts) {
+  return receipts.some((entry) => entry.sessionId === sessionId && (entry.kind ?? "receipt") === "receipt" && entry.status !== "pending");
+}
+function hasTerminal(record, receipts, session) {
+  if (typeof record.notifiedAt === "number" && Number.isFinite(record.notifiedAt))
+    return true;
+  if (receiptClosedFor(record.sessionId, receipts))
+    return true;
+  return typeof session?.settledAt === "number";
+}
+function idleSinceOf(record, session) {
+  const dispatchedAt = Number.isFinite(record.dispatchedAt) ? record.dispatchedAt : 0;
+  const changedAt = finiteNumber(session?.lastSeqChangeAt) ?? dispatchedAt;
+  return Math.max(dispatchedAt, changedAt);
+}
+function judgeSession(input) {
+  const { now, config, record, probe, session, receipts } = input;
+  if (hasTerminal(record, receipts, session))
+    return { kind: "settled" };
+  if (!probe.ok)
+    return { kind: "undecidable", reason: probe.reason ?? "the harness would not resolve this Session" };
+  const status = typeof probe.status === "string" && probe.status !== "" ? probe.status : undefined;
+  if (status === undefined)
+    return { kind: "undecidable", reason: "the harness reports no status for this Session" };
+  const idleFor = now - idleSinceOf(record, session);
+  if (status === "idle") {
+    if (idleFor < config.idleMinutes * MINUTE_MS)
+      return { kind: "quiet", reason: "idle-not-due" };
+    const attempt = session?.inquiryCount ?? 0;
+    if (attempt >= config.inquiryMaxPerSession)
+      return { kind: "quiet", reason: "inquiry-capped" };
+    const lastInquiryAt = finiteNumber(session?.lastInquiryAt);
+    if (lastInquiryAt !== undefined && now - lastInquiryAt < config.inquiryCooldownMinutes * MINUTE_MS) {
+      return { kind: "quiet", reason: "inquiry-cooldown" };
+    }
+    return { kind: "inquiry", idleMinutes: Math.floor(idleFor / MINUTE_MS), attempt: attempt + 1 };
+  }
+  const seq = finiteNumber(probe.seq);
+  if (seq === undefined || session === undefined)
+    return { kind: "quiet", reason: "no-seq-baseline" };
+  if (session.lastSeq !== seq)
+    return { kind: "quiet", reason: "no-seq-baseline" };
+  const changedAt = finiteNumber(session.lastSeqChangeAt);
+  if (changedAt === undefined)
+    return { kind: "quiet", reason: "no-seq-baseline" };
+  const stillFor = now - changedAt;
+  if (stillFor < config.stallMinutes * MINUTE_MS)
+    return { kind: "quiet", reason: "stall-not-due" };
+  if (typeof session.stuckNotifiedAt === "number")
+    return { kind: "quiet", reason: "stall-reported" };
+  return { kind: "stalled", stillMinutes: Math.floor(stillFor / MINUTE_MS), seq };
+}
+function batchKeyOf(record) {
+  const key = typeof record.dispatcherSessionId === "string" ? record.dispatcherSessionId : "";
+  if (key === "" || key === record.sessionId)
+    return "";
+  return key;
+}
+function titleOf(record) {
+  const title = typeof record.title === "string" ? record.title.trim() : "";
+  return title === "" ? "(untitled)" : title;
+}
+function cloneProgressState(state) {
+  return JSON.parse(JSON.stringify(state));
+}
+function planScan(input) {
+  const { now, config, rows, receipts, probes, dispatchers } = input;
+  const state = cloneProgressState(input.state);
+  const sends = [];
+  let settled = 0;
+  let undecidable = 0;
+  const candidates = [];
+  for (const row of rows) {
+    const session = state.sessions[row.sessionId];
+    if (hasTerminal(row, receipts, session)) {
+      settled += 1;
+      if (receiptClosedFor(row.sessionId, receipts)) {
+        const entry = session ?? { firstSeenAt: now };
+        state.sessions[row.sessionId] = entry;
+        if (typeof entry.settledAt !== "number")
+          entry.settledAt = now;
+      }
+      continue;
+    }
+    candidates.push(row);
+  }
+  for (const row of candidates) {
+    const existing = state.sessions[row.sessionId];
+    const session = existing ?? { firstSeenAt: now };
+    state.sessions[row.sessionId] = session;
+    const probe = probes[row.sessionId] ?? { ok: false, reason: "this Session was not probed in this scan" };
+    const verdict = judgeSession({ now, config, record: row, probe, session, receipts });
+    if (probe.ok) {
+      const seq = finiteNumber(probe.seq);
+      if (seq !== undefined) {
+        if (session.lastSeq !== seq) {
+          session.lastSeq = seq;
+          session.lastSeqChangeAt = now;
+          delete session.stuckNotifiedAt;
+        } else if (session.lastSeqChangeAt === undefined) {
+          session.lastSeqChangeAt = now;
+        }
+      }
+    }
+    if (verdict.kind === "undecidable") {
+      undecidable += 1;
+      continue;
+    }
+    if (verdict.kind === "inquiry") {
+      sends.push({
+        to: row.sessionId,
+        kind: "inquiry",
+        text: inquiryText({
+          title: titleOf(row),
+          sessionId: row.sessionId,
+          idleMinutes: verdict.idleMinutes,
+          thresholdMinutes: config.idleMinutes,
+          attempt: verdict.attempt,
+          max: config.inquiryMaxPerSession
+        }),
+        requestId: `progress-inquiry:${row.sessionId}:${verdict.attempt}`
+      });
+      session.inquiryCount = verdict.attempt;
+      session.lastInquiryAt = now;
+      continue;
+    }
+    if (verdict.kind === "stalled") {
+      const batchKey = batchKeyOf(row);
+      const target = batchKey === "" ? "" : dispatchers[batchKey] ?? "";
+      if (target === "" || target === row.sessionId)
+        continue;
+      sends.push({
+        to: target,
+        kind: "stall",
+        text: stallText({
+          title: titleOf(row),
+          sessionId: row.sessionId,
+          seq: verdict.seq,
+          stillMinutes: verdict.stillMinutes,
+          thresholdMinutes: config.stallMinutes
+        }),
+        requestId: `progress-stall:${row.sessionId}:${verdict.seq}`
+      });
+      session.stuckNotifiedAt = now;
+    }
+  }
+  const byBatch = new Map;
+  for (const row of candidates) {
+    const key = batchKeyOf(row);
+    if (key === "")
+      continue;
+    const list = byBatch.get(key) ?? [];
+    list.push(row);
+    byBatch.set(key, list);
+  }
+  const remainingByBatch = {};
+  for (const [key, list] of byBatch)
+    remainingByBatch[key] = list.length;
+  for (const key of new Set([...Object.keys(state.batches), ...byBatch.keys()])) {
+    const batch = state.batches[key];
+    const count = remainingByBatch[key] ?? 0;
+    if (batch === undefined) {
+      if (count === 0)
+        continue;
+      state.batches[key] = { baselineN: count, maxN: count, baselineAt: now, tiersSent: [], summaryCount: 0 };
+      continue;
+    }
+    if (count === 0) {
+      delete state.batches[key];
+      continue;
+    }
+    if (count > batch.baselineN) {
+      batch.baselineN = count;
+      batch.maxN = Math.max(batch.maxN, count);
+      batch.baselineAt = now;
+      batch.tiersSent = [];
+      continue;
+    }
+    if (!config.summaryEnabled)
+      continue;
+    const thresholds = tierThresholds(batch.baselineN);
+    const crossed = [];
+    for (let k = 1;k <= thresholds.length; k += 1) {
+      if (count <= thresholds[k - 1] && !batch.tiersSent.includes(k))
+        crossed.push(k);
+    }
+    if (crossed.length === 0)
+      continue;
+    if (batch.summaryCount >= tierCap(batch.maxN))
+      continue;
+    const lastSummaryAt = finiteNumber(batch.lastSummaryAt);
+    if (lastSummaryAt !== undefined && now - lastSummaryAt < config.summaryCooldownMinutes * MINUTE_MS)
+      continue;
+    const target = dispatchers[key] ?? "";
+    if (target === "")
+      continue;
+    const items = (byBatch.get(key) ?? []).slice(0, config.summaryListLimit);
+    const count0 = batch.summaryCount + 1;
+    sends.push({
+      to: target,
+      kind: "summary",
+      text: summaryText({
+        remaining: count,
+        baselineN: batch.baselineN,
+        tiers: crossed,
+        count: count0,
+        cap: tierCap(batch.maxN),
+        items: items.map((item) => ({ title: titleOf(item), sessionId: item.sessionId })),
+        listLimit: config.summaryListLimit
+      }),
+      requestId: `progress-summary:${key}:${count0}`
+    });
+    batch.tiersSent = [...batch.tiersSent, ...crossed].sort((a, b) => a - b);
+    batch.summaryCount = count0;
+    batch.lastSummaryAt = now;
+  }
+  const nextState = pruneProgressState(state, {
+    liveSessionIds: rows.map((row) => row.sessionId),
+    remainingByBatch
+  });
+  return { sends, nextState, candidates: candidates.length, settled, undecidable };
+}
+function hasUnsettled(input) {
+  return input.rows.some((row) => !hasTerminal(row, input.receipts, input.state.sessions[row.sessionId]));
+}
+function inquiryText(input) {
+  return [
+    `[进度问询 · ${input.title}] session ${input.sessionId} · 已闲置 ${input.idleMinutes} 分钟（阈值 ${input.thresholdMinutes}）· 第 ${input.attempt}/${input.max} 次`,
+    "台账上这一单还没有终态：做完了请在最终答复末尾写 [DISPATCH DONE]；卡住了回一条说明卡在哪一步。"
+  ].join(`
+`);
+}
+function stallText(input) {
+  return [
+    `[疑似卡住 · ${input.title}] session ${input.sessionId} · 在跑，但 seq=${input.seq} 已连续 ${input.stillMinutes} 分钟没有新事件（阈值 ${input.thresholdMinutes}）`,
+    "这一条只做标记、不插话：用 read_session_transcript 看它停在哪；要收口就续投或重派。"
+  ].join(`
+`);
+}
+function summaryText(input) {
+  const lines = input.items.map((item) => `- ${item.title} · session ${item.sessionId}`);
+  const more = input.remaining > input.items.length ? `- …另有 ${input.remaining - input.items.length} 单未列（上限 ${input.listLimit}）` : "";
+  return [
+    `[未收口汇总] 剩余 ${input.remaining}/${input.baselineN} 单没有终态 · 本次跨过档位 ${input.tiers.join(",")} · 第 ${input.count}/${input.cap} 条`,
+    ...lines,
+    ...more === "" ? [] : [more]
+  ].join(`
+`);
 }
 
 // src/core.ts
@@ -1387,7 +1894,7 @@ async function withLedgerLock(ledgerPath, task) {
 }
 async function appendDispatch(ledgerPath, record) {
   await withLedgerLock(ledgerPath, async () => {
-    await mkdir2(dirname3(ledgerPath), { recursive: true });
+    await mkdir2(dirname4(ledgerPath), { recursive: true });
     await appendFile(ledgerPath, `${JSON.stringify(record)}
 `, "utf8");
     try {
@@ -1463,7 +1970,7 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
   const text = keptRecords.map((record) => JSON.stringify(record)).join(`
 `) + `
 `;
-  await mkdir2(dirname3(ledgerPath), { recursive: true });
+  await mkdir2(dirname4(ledgerPath), { recursive: true });
   const tmp = ledgerPath + "." + process.pid + ".tmp";
   await writeFile2(tmp, text, "utf8");
   await rename2(tmp, ledgerPath);
@@ -1892,6 +2399,14 @@ function createDispatchNotifier(deps = {}) {
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS;
   const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60000);
   const botStateOpts = { botStatePath: deps.botStatePath, env: deps.env, home: deps.home };
+  const progressConfigPath = deps.progressConfigPath ?? join3(dirname4(ledgerPath), PROGRESS_CONFIG_FILE);
+  const progressStatePath = deps.progressStatePath ?? join3(dirname4(ledgerPath), PROGRESS_STATE_FILE);
+  const progressLoad = loadProgressConfig(progressConfigPath, log);
+  const progressOff = progressLoad.disabled;
+  if (progressOff)
+    log(`the progress scan is off: ${progressLoad.reason}`);
+  const progressConfig = progressLoad.config;
+  let nextScanAt = now();
   const pending = new Map;
   const notified = new Set;
   const endingSent = new Set;
@@ -1952,6 +2467,7 @@ function createDispatchNotifier(deps = {}) {
     }, Math.max(1, delay));
   }
   async function armFromOutbox() {
+    await progressTick();
     let entries;
     try {
       entries = await readOutbox(outboxPath);
@@ -1961,11 +2477,14 @@ function createDispatchNotifier(deps = {}) {
     }
     const owed = pendingOf(entries);
     const deadlines = pendingDeadlines(entries);
-    if (owed.length === 0 && deadlines.length === 0) {
+    const progressDebt = progressOff ? false : await hasUnsettledDispatches(entries);
+    if (owed.length === 0 && deadlines.length === 0 && !progressDebt) {
       disarmRetry();
       return;
     }
     let next = Number.POSITIVE_INFINITY;
+    if (progressDebt)
+      next = Math.min(next, Math.max(1, nextScanAt - now()));
     const receipts = owed.filter((entry) => kindOf(entry) === "receipt");
     if (receipts.length > 0) {
       const attempts = receipts.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0);
@@ -1976,6 +2495,85 @@ function createDispatchNotifier(deps = {}) {
       next = Math.min(next, Math.max(1, soonestDue - now()), deadlineCheckMs);
     }
     armRetry(next);
+  }
+  async function hasUnsettledDispatches(receipts) {
+    try {
+      const rows = await readLedger(ledgerPath);
+      return hasUnsettled({ rows, receipts, state: readProgressState(progressStatePath, { log }) });
+    } catch (error) {
+      log(`the dispatch ledger could not be read, so the progress scan was not scheduled this round (${reasonOf(error)}).`);
+      return false;
+    }
+  }
+  async function progressTick() {
+    if (progressOff)
+      return;
+    if (now() < nextScanAt)
+      return;
+    nextScanAt = now() + progressConfig.scanMinutes * 60000;
+    try {
+      await runProgressScan();
+    } catch (error) {
+      log(`the progress scan failed (${reasonOf(error)}).`);
+    }
+  }
+  async function runProgressScan() {
+    let rows;
+    try {
+      rows = await readLedger(ledgerPath);
+    } catch (error) {
+      log(`the progress scan skipped this round: the dispatch ledger could not be read (${reasonOf(error)}).`);
+      return;
+    }
+    let receipts;
+    try {
+      receipts = await readOutbox(outboxPath);
+    } catch (error) {
+      log(`the progress scan skipped this round: the receipt outbox could not be read (${reasonOf(error)}).`);
+      return;
+    }
+    const state = readProgressState(progressStatePath, { log });
+    const controller = deps.controllerOf?.();
+    const probes = {};
+    for (const row of rows) {
+      if (probes[row.sessionId] !== undefined)
+        continue;
+      if (typeof controller?.resolveAgent !== "function") {
+        probes[row.sessionId] = { ok: false, reason: "this harness has no sessionController.resolveAgent" };
+        continue;
+      }
+      const resolved = await resolveQuietly(controller, row.sessionId);
+      if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
+        probes[row.sessionId] = { ok: false, reason: "the harness would not resolve this Session" };
+        continue;
+      }
+      const status = typeof resolved.agent.status === "string" ? resolved.agent.status : undefined;
+      const rawSeq = Number(resolved.agent.session?.seq);
+      const seq = Number.isFinite(rawSeq) ? rawSeq : undefined;
+      probes[row.sessionId] = { ok: true, ...status === undefined ? {} : { status }, ...seq === undefined ? {} : { seq } };
+    }
+    const dispatchers = {};
+    for (const row of rows) {
+      const key = batchKeyOf(row);
+      if (key === "" || dispatchers[key] !== undefined)
+        continue;
+      const target = await resolveDispatcherTarget(row, botStateOpts);
+      dispatchers[key] = target.sessionId;
+    }
+    const plan = planScan({ now: now(), config: progressConfig, state, rows, receipts, probes, dispatchers });
+    let sent = 0;
+    for (const send of plan.sends) {
+      if (typeof controller?.prompt !== "function")
+        break;
+      try {
+        await controller.prompt({ requestId: send.requestId, sessionId: send.to, mode: "queue", content: [{ type: "text", text: send.text }] }, AbortSignal.timeout(NOTIFY_TIMEOUT_MS));
+        sent += 1;
+      } catch (error) {
+        log(`the progress ${send.kind} for ${send.to} did not go through (${reasonOf(error)}).`);
+      }
+    }
+    writeProgressState(progressStatePath, plan.nextState, { log });
+    log(`progress scan: ${plan.candidates} candidate(s), ${plan.settled} settled, ${plan.undecidable} undecidable, ${sent} message(s) sent.`);
   }
   async function lookupRecord(sessionId) {
     try {
@@ -2335,11 +2933,11 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     }
     return "escalated";
   }
-  async function writeClosedReceipt(sessionId, dispatcher, returnTo, headSeq, endTime, abandonedReason, turn, reason) {
+  async function writeClosedReceipt(sessionId, dispatcher, returnTo, terminalKey, endTime, abandonedReason, turn, reason) {
     const entry = {
-      receiptId: receiptIdOf(sessionId, headSeq),
+      receiptId: receiptIdOf(sessionId, terminalKey),
       sessionId,
-      headSeq,
+      headSeq: terminalKey,
       dispatcherSessionId: dispatcher,
       ...returnTo === undefined ? {} : { returnTo },
       mark: "",
@@ -2465,7 +3063,8 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     }
     if (owed.length === 0) {
       attemptLedger.clear();
-      disarmRetry();
+      await progressTick();
+      await armFromOutbox();
       return report;
     }
     const owing = new Set(owed.map((entry) => entry.receiptId));
@@ -2526,6 +3125,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
         report.pending += 1;
       }
     }
+    await progressTick();
     await armFromOutbox();
     return report;
   }
@@ -2645,7 +3245,7 @@ function reasonOf2(error) {
   return error instanceof Error ? error.message : String(error);
 }
 async function writeAtomicDefault(path, text) {
-  const dir = dirname4(path);
+  const dir = dirname5(path);
   await mkdir3(dir, { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile3(tmp, text, "utf8");
@@ -2856,9 +3456,9 @@ function installAutoResume(ctx, opts = {}) {
 }
 
 // src/panel.ts
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname5, join as join5 } from "node:path";
+import { dirname as dirname6, join as join5 } from "node:path";
 var PANEL_ROUTE = "/session-create/launch-options";
 var FALLBACK_PRESET_IDS = ["standard", "cordis", "chat", "ptc", "minimal"];
 var FALLBACK_PERMISSION = "danger-full-access";
@@ -3266,11 +3866,11 @@ function rewriteFields(text, patch) {
 `, reordered: true };
 }
 function writeAtomic(path, text) {
-  mkdirSync2(dirname5(path), { recursive: true });
+  mkdirSync3(dirname6(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync2(tmp, text, "utf8");
+  writeFileSync3(tmp, text, "utf8");
   try {
-    renameSync(tmp, path);
+    renameSync2(tmp, path);
   } catch (error) {
     try {
       unlinkSync(tmp);
@@ -3337,7 +3937,7 @@ async function writePatch(host, patch) {
   const path = launchOptionsPath(env, home);
   const before = loadLaunchConfig({ env, home, host: defaults });
   const expected = validateLaunchConfig({ ...before, ...patch });
-  const next = rewriteFields(readFileSync2(path, "utf8"), patch);
+  const next = rewriteFields(readFileSync3(path, "utf8"), patch);
   writeAtomic(path, next.text);
   const after = loadLaunchConfig({ env, home, host: defaults });
   if (JSON.stringify(after) !== JSON.stringify(expected)) {

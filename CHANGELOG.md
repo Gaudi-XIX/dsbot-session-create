@@ -2,6 +2,22 @@
 
 按提交日期记。发布到 npm 的版本号以本文件与 `package.json` 一致。
 
+## 0.17.0 · 2026-12-20
+
+**进度问询：按固定节拍做纯脚本自查（空闲无终态探询、在跑无新事件标记、未收口分档汇总），并补回执键正名与测试临时根收口**
+
+- **新增进度问询**（`src/progress-inquiry.ts` +655、`src/config.ts`、`src/core.ts`、`test/progress-inquiry.test.ts`、`test/progress-scan.test.ts`）：回执与 deadline 都只能看见「安静下来的会话」和「过了 dueAt 的会话」，看不见「在跑但不出活」。新增每 30 分钟一次的只读自查（挂在既有单槽定时器上，台账无欠账时整个摘掉；进程起来先扫一次），纯整数与时间戳比较、无模型判断、不问用户、不动台账业务字段：
+  - **空闲且无终态**：`status === 'idle'`、台账无 `notifiedAt`、回执账无已收口 receipt、状态账无 `settledAt`，且空闲已过 `idleMinutes` → 向被派会话自己投一条探询（带标题、sessionId、闲置分钟数与第几次），同一会话两次至少隔 `inquiryCooldownMinutes`，最多 `inquiryMaxPerSession` 次。
+  - **在跑但无新事件**：`status` 非 idle、宿主 `session.seq` 与上次观测相同、已过 `stallMinutes` → 只向派单方投一条标记，不往被派会话里插话；同一段停滞只报一次，seq 一变即可再报。
+  - **不可判定**：宿主解析不出会话或没给 `status` → 一条都不发，只留一行日志。
+  - **分档汇总**：批 = 一个派单方，批内未收口量 R 降到 N/2、N/4、N/8… 时合并成一条汇总（一次跨几档也只发一条），最多 `ceil(log2 N)` 条，同批两条至少隔 `summaryCooldownMinutes`；冷却挡住时不消费档位。
+  - **阈值文件**：与台账同目录的 `progress-config.json`，8 个键（`scanMinutes`/`idleMinutes`/`stallMinutes`/`inquiryCooldownMinutes`/`inquiryMaxPerSession`/`summaryCooldownMinutes`/`summaryEnabled`/`summaryListLimit`）；缺文件全默认、缺字段该字段默认，未知键或错类型整份判无效并关掉进度问询（派单与回执照常）。**不复用** `launch-options.json`——后台扫描的阈值不该有权让派单失败。
+  - **状态账**：同目录 `progress-inquiry.json`，逐会话记 `lastSeq`/`lastSeqChangeAt`/探询次数/卡住标记/`settledAt`，逐批记基线 N/`maxN`/已发档位/汇总条数；原子写、内容不变不写、空账不落盘。`settledAt` 是永久抑制戳，避免已结会话被每 24 小时重问。扫描不读会话正文、不发 `steer`，三条消息一律 `queue`。
+- **回执去重键正名**（`src/core.ts`、`src/outbox.ts`、`test/notify.test.ts`）：`receiptIdOf` / `writeClosedReceipt` 的混合单位形参 `headSeq` 更名为 `terminalKey`（含体内引用与注释），补 ghost / legacy 两条非权威投递路径的 `requestId` 稳定键断言。
+- **测试临时根收口**（`test/helpers/tmp-root.ts` 等 10 档）：真盘用例统一收进唯一临时根，跑后 `.tmp` 零文件残留。
+- **文档**：README 补进度问询配置表与只读边界；PRODUCT.md 核心哲学版入库，备份批次排除出版本控制。
+- **实测读数**：`bun test` = 416 pass / 0 fail / 1672 expect / 13 files；`bun run build` → `index.js` 190,729 字节（sha256 `253849a73693f9bdfb18d3de31212cef79405778e354e4fc12459336737b4646`）；`bun run build:client` → `dist/client.js` 12,682 字节（sha256 `14f57d0fe9912ae1390eaef7e11a1792545cf0abcf31f7c76b6cf0fab07b344b`，与 0.16.0 同值）。
+
 ## 0.16.0 · 2026-12-20
 
 **配置入口搬到插件详情页：新增客户端半边（`dist/client.js`）把 `launch-options.json` 的 8 个字段做成一张表单；持久层新增 `workspace`/`folder` 与位置默认值合并；旧 HTML 面板整族移除**
