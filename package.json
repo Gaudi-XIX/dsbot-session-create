@@ -37,6 +37,9 @@
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-tools": "*"
   },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
