@@ -245,11 +245,11 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 #### 插件自管的 deadline 兜底
 
-回执本身由 receipt outbox 保证送达（只要这一单产出过终态标记，见上一节）；这一节是**过期待办提醒**——每单派送时插件自己建一条 deadline watch，派活方**不再碰任何调度任务**（不写 `schedule.json`、不取 `ctx.schedule`、不新增任何常驻定时器）。
+回执本身由 receipt outbox 保证送达（只要这一单产出过终态标记，见上一节）；这一节是**过期待办提醒**——每单派送时插件自己建一条 deadline watch，派活方**不再碰任何调度任务**（不写 `schedule.json`、不取 `ctx.schedule`、不新增第二个定时器槽）。
 
 - **谁建谁关**：插件在派送落账成功后自动入账一条 watch；同一单的回执投出去（或派活方已读过终态）时顺手关掉。到点还没收口，插件向派活方投**一次**「超时请人介入」，不会反复催。
 - **时长哪来**：优先级是工具显式参数 `deadlineMinutes` > `launch-options.json` 的 `deadlineMinutes` > 台账历史（**近 30 条**有效样本派活时长的 p95 × 1.2，向上取整到分钟）。样本不足 5 条时不出 watch，结果里如实说 `fewer than 5 completed dispatches are on the ledger`；台账写失败或 outbox 关掉（`DSH_SESSION_CREATE_OUTBOX_DISABLE=1`）也如实说明，不假装建了。
-- **检查节奏**：默认每 60 秒查一次（`deadlineCheckMs` 可注入），与回执退避**共用同一个单槽定时器**；账上没有任何 pending 时定时器整个不 arm，不是常驻巡检。到点时若会话还在跑、或还有忙着的子会话，就只读续排下一次检查，不打扰。
+- **检查节奏**：默认每 60 秒查一次（`deadlineCheckMs` 可注入），与回执退避、进度扫描**共用同一个单槽定时器**；三类债（回执账上的 pending、deadline watch、台账上还没有终态的派单）全空才摘掉定时器——任一类在场都会续排。到点时若会话还在跑、或还有忙着的子会话，就只读续排下一次检查，不打扰。
 - **台账里没有这一单时**：watch 最多再查 5 次（`ORPHAN_WATCH_MAX_CHECKS`，每次一个检查间隔），仍没有就 `abandoned (record-gone)` 关账——否则它会变成一个永远续排的定时器。台账**读不出来**（权限、路径是目录）不算孤儿：读失败不累加次数、watch 照旧等着。
 - **重启兜底**：watch 与回执同账（`receipt-outbox.json`），宿主重启后由 `reconcile()` 扫盘重建，不会因为重启丢掉这笔提醒债。
 
@@ -264,10 +264,39 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 - **记账点前移到 `turn/end`**：不等 120 秒静默窗口。崩溃窗口从「整整一个静默期」缩到「一次 page 读取」，并且「欠不欠」与「能不能投」解耦——门四之后的任何一道门失败都不再丢账。
 - **重启补投的触发点只有一处**：`installDispatchNotify()` 挂完 `session/event` 监听立刻 `reconcile()` 扫一遍盘（重试另有独立的单槽定时器回调，不算补投触发点）。进程刚起时内存里没有任何待投状态，这是唯一能重建它的时机。
 - **收口口径**：投出去了就 `delivered`；派活方没了/自派自就 `abandoned (dispatcher-gone)`；同会话来了新终态、旧账被顶掉就 `abandoned (superseded)`；重试 40 次用尽就 `abandoned (max-attempts)`；台账里已经没有这一单、连查 5 次仍未出现就 `abandoned (record-gone)`；台账修剪丢弃的欠回执行也补一条 `abandoned (record-gone)`（见下条「台账修剪时的记废补账」）。派活方**已读**不是 abandoned——账上照 `delivered` 收口。
-- **退避与上限**：`30s → 60s → 120s → 300s → 600s`，第 6 次起固定 600 秒；单条最多重试 40 次（`RECEIPT_BACKOFF_MS`、`RECEIPT_MAX_ATTEMPTS`）。退避把覆盖期拉到约 6 小时，同时把债务期的开销压到每 10 分钟一次读盘。重试走既有注入面的单槽定时器（`deps.setTimer`），**账上没债就没有定时器**，不是常驻巡检。
+- **退避与上限**：`30s → 60s → 120s → 300s → 600s`，第 6 次起固定 600 秒；单条最多重试 40 次（`RECEIPT_BACKOFF_MS`、`RECEIPT_MAX_ATTEMPTS`）。退避把覆盖期拉到约 6 小时，同时把债务期的开销压到每 10 分钟一次读盘。重试走既有注入面的单槽定时器（`deps.setTimer`），摘除条件是**三类债全空**（回执 pending／deadline watch／台账上还没有终态的派单），任一类在场就续排——其中第三类就是下面的进度扫描。
 - **保留期**：只清已关闭且超过 24 小时的账（`RECEIPT_RETENTION_MS`）；`pending` 一条都不按时间清——按时间清 pending 等于静默丢债。
 - **fail-open**：账读不出、写不进只记一行日志，不打断当场那次投递。账是可靠性补强，不能反过来变成新的失败点。
 - **台账修剪时的记废补账**：台账会话数超上限被修剪丢弃的欠回执行（没有 `notifiedAt`、有派活方、且非自派自），在修剪时补一条 `abandoned (record-gone)` 终态账（幂等键 `<sessionId>@<dispatchedAt>`），把「台账已删、回执账无条目」的悬空回执补掉。**边界**：回执账总量上限是 100 条（`RECEIPT_OUTBOX_MAX`），一次性批量修剪补写的条数超过上限时，超出部分连同被挤出的既有收口账一起按 `closedAt` 升序淘汰——那些台账行仍然是悬空态。配对不变量只对**能进回执账的那部分**欠回执行成立。
+
+#### 进度问询（progress-config.json）
+
+回执与 deadline 都只能看见「安静下来的会话」和「过了 dueAt 的会话」，看不见「在跑但不出活」。这一节是按固定节拍做的只读自查：纯整数与时间戳比较，全程无模型判断，**不问用户、不动台账业务字段**（`src/progress-inquiry.ts` 出判定，`src/core.ts` 的 `runProgressScan` 只做采集与投递）。
+
+- **节拍**：默认每 30 分钟一次（`scanMinutes`），挂在上文那个单槽定时器上——台账上一单都不欠时它整个摘掉，不另起第二个定时器。进程起来先扫一次。
+- **三类判定**（全部确定性比较，读的是台账、`receipt-outbox.json` 与宿主 `resolveAgent` 给的 `status`/`session.seq`）：
+  - **空闲且无终态**：`status === 'idle'`、台账行没有 `notifiedAt`、回执账没有这一单的已收口 receipt、状态账没有 `settledAt`，且空闲已过 `idleMinutes`。→ 向**被派会话自己**投一条探询（正文带标题、sessionId、闲置分钟数与第几次），同一会话两次探询至少隔 `inquiryCooldownMinutes`，总共最多 `inquiryMaxPerSession` 次。
+  - **在跑但无新事件**：`status` 非 idle、宿主给的 `session.seq` 与上一次观测相同、已过 `stallMinutes`。→ 只向**派单方**投一条标记，**不往被派会话里插话**；同一段停滞只报一次（seq 一变即可再报）。
+  - **不可判定**：宿主解析不出这个会话，或没给 `status`。→ 一条都不发，只留一行日志（对已销毁会话发探询是纯噪音，对其他会话插话又违反「在跑不打扰」）。
+- **分档汇总**：批 = 一个派单方（`dispatcherSessionId`；缺失或自派的台账行不进批）。批内未收口量 R 降到 N/2、N/4、N/8… 时给派单方**合并成一条**汇总（一次跨几档也只发一条），最多 `ceil(log2 N)` 条，同批两条汇总至少隔 `summaryCooldownMinutes`。冷却挡住时**不消费档位**——消费了却没发会永久丢一档。
+  - 汇总**只在未收口量真的下降时来**：老单只增不减的话 R 永不下降，这一路就不会响；老单的兜底靠上面两类判定。
+- **阈值文件**：与台账同目录的 `progress-config.json`（缺省 `<DSH_HOME>/bot/session-create/progress-config.json`）。它**不复用 `launch-options.json`**——那份文件的对外承诺是「未知字段、错类型都会让派单失败」，而一段后台扫描的阈值不该有权让派单失败。
+
+| 键 | 类型 | 默认 | 含义 |
+|----|------|------|------|
+| `scanMinutes` | 正整数 | `30` | 扫描节拍 |
+| `idleMinutes` | 正整数 | `30` | 空闲多久算「疑似漏回执」 |
+| `stallMinutes` | 正整数 | `60` | 在跑多久无新事件算「疑似卡住」 |
+| `inquiryCooldownMinutes` | 正整数 | `60` | 同一会话两次探询的最小间隔 |
+| `inquiryMaxPerSession` | 正整数 | `2` | 单会话自动探询总次数上限 |
+| `summaryCooldownMinutes` | 正整数 | `60` | 同批两条汇总的最小间隔 |
+| `summaryEnabled` | 布尔 | `true` | 分档汇总开关 |
+| `summaryListLimit` | 1–20 的整数 | `5` | 汇总正文最多列几条明细 |
+
+- **缺文件 = 全默认；缺字段 = 该字段默认**。未知键或错类型则**整份判无效并关掉进度问询**（日志一行，派单与回执照常）——它没有让派单失败的权力，也不允许半份配置生效。
+- **观测点落盘**：与台账同目录的 `progress-inquiry.json` 逐会话记 `lastSeq`／`lastSeqChangeAt`／探询次数／卡住标记／`settledAt`，逐批记基线 N／`maxN`／已发档位／汇总条数。原子写（`tmp` + `rename`）、内容没变就不写；空账不落盘。`settledAt` 是永久抑制戳：回执账 24 小时后会修剪掉已收口账，放弃收口的单又不写 `notifiedAt`，没有它就等于把早已结过账的会话每 24 小时重新问一遍。
+- **只读边界**：扫描不写台账业务字段、不读会话正文（读正文会写 `lastReadSeq`，把派单方「新事件计数」吃掉），也不发 `steer`——三条消息一律 `queue`。
+- **本卡不含界面**：插件详情页里改这几个阈值另开一卡，本卡的写域只到后端与配置文件。
 
 #### 残余五条
 

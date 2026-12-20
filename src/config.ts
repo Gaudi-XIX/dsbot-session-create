@@ -242,3 +242,104 @@ export function loadLaunchConfig(options: LoadOptions = {}): LaunchConfig {
   }
   return validateLaunchConfig(parsed)
 }
+
+// ---------------------------------------------------------------------------
+// 进度问询阈值（独立文件 progress-config.json）
+// ---------------------------------------------------------------------------
+// 为什么不并进 launch-options.json：那份文件的对外承诺是本文件模板注释里那句「未知字段、错类型都会让派单失败」，
+// 而一段背景扫描的阈值不该具备让派单失败的能力；它的键集由 DEFAULT_LAUNCH_CONFIG 封闭（CONFIG_KEYS）、
+// 由 validateLaunchConfig 校验，扩字段会连带改面板快照与 `client/types.ts` 的可改字段契约（那个 UI 另卡）。
+// 所以阈值走独立文件：缺文件＝全默认；未知键或错类型＝整份判无效并关掉进度问询，**绝不抛**。
+// 口径来源：design.md D-2 与 planning-context.md「LEAD 裁定（2026-12-20 10:27）」第 1 条。
+export const PROGRESS_CONFIG_FILE = 'progress-config.json'
+
+export type ProgressConfig = {
+  scanMinutes: number
+  idleMinutes: number
+  stallMinutes: number
+  inquiryCooldownMinutes: number
+  inquiryMaxPerSession: number
+  summaryCooldownMinutes: number
+  summaryEnabled: boolean
+  summaryListLimit: number
+}
+
+// 默认值出处：planning-context.md「用户已确认的规则」（用户 2026-12-19 17:30 口径）——
+// 30 分钟节拍、空闲 30 分钟/在跑 60 分钟两条阈值、同会话探询冷却 60 分钟与最多 2 次、同批汇总冷却 60 分钟；
+// summaryListLimit=5 见 design.md「Data Model」表。
+export const DEFAULT_PROGRESS_CONFIG: ProgressConfig = {
+  scanMinutes: 30,
+  idleMinutes: 30,
+  stallMinutes: 60,
+  inquiryCooldownMinutes: 60,
+  inquiryMaxPerSession: 2,
+  summaryCooldownMinutes: 60,
+  summaryEnabled: true,
+  summaryListLimit: 5,
+}
+
+export const PROGRESS_CONFIG_KEYS = [
+  'scanMinutes',
+  'idleMinutes',
+  'stallMinutes',
+  'inquiryCooldownMinutes',
+  'inquiryMaxPerSession',
+  'summaryCooldownMinutes',
+  'summaryEnabled',
+  'summaryListLimit',
+] as const
+
+/** 加载结果：disabled 时 config 恒为默认值（调用方整条扫描旁路，只用 reason 记一行日志）。 */
+export type ProgressConfigLoad = { disabled: boolean; reason?: string; config: ProgressConfig }
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
+}
+
+export function validateProgressConfig(value: unknown): ProgressConfigLoad {
+  const fallback: ProgressConfigLoad = { disabled: true, config: { ...DEFAULT_PROGRESS_CONFIG } }
+  if (!isPlainObject(value)) return { ...fallback, reason: 'progress-config.json: 顶层必须是对象' }
+  for (const key of Object.keys(value)) {
+    if (!(PROGRESS_CONFIG_KEYS as readonly string[]).includes(key)) {
+      return { ...fallback, reason: `progress-config.json: 未知字段 ${key}` }
+    }
+  }
+  const config: ProgressConfig = { ...DEFAULT_PROGRESS_CONFIG }
+  for (const key of PROGRESS_CONFIG_KEYS) {
+    if (value[key] === undefined) continue
+    if (key === 'summaryEnabled') {
+      if (typeof value[key] !== 'boolean') return { ...fallback, reason: 'progress-config.json: summaryEnabled 必须是布尔值' }
+      config.summaryEnabled = value[key] as boolean
+      continue
+    }
+    const parsed = positiveInteger(value[key])
+    if (parsed === undefined) return { ...fallback, reason: `progress-config.json: ${key} 必须是正整数` }
+    config[key] = parsed
+  }
+  if (config.summaryListLimit > 20) {
+    return { ...fallback, reason: 'progress-config.json: summaryListLimit 必须是 1–20 的整数' }
+  }
+  return { disabled: false, config }
+}
+
+/** 读阈值文件。缺文件／读不出来／空文件一律按全默认继续（fail-open：它管的是背景扫描，不是派单主链路）。 */
+export function loadProgressConfig(path: string, log?: (line: string) => void): ProgressConfigLoad {
+  const defaults: ProgressConfigLoad = { disabled: false, config: { ...DEFAULT_PROGRESS_CONFIG } }
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'ENOENT') log?.(`progress-config.json 读不出来，进度问询按全默认继续: ${(error as Error).message}`)
+    return defaults
+  }
+  if (text.trim() === '') return defaults
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    return { disabled: true, reason: `progress-config.json 不是合法 JSON: ${(error as Error).message}`, config: { ...DEFAULT_PROGRESS_CONFIG } }
+  }
+  return validateProgressConfig(parsed)
+}
+

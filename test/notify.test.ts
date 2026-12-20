@@ -89,7 +89,7 @@ async function seed(ledgerPath: string, overrides: Partial<DispatchRecord> = {})
   return record
 }
 
-function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: string } = {}) {
+function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: string; progressStatePath?: string } = {}) {
   const ledgerPath = ledgerFor(name)
   const timers: Timer[] = []
   const prompts: Record<string, unknown>[] = []
@@ -163,6 +163,9 @@ function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: 
     ledger: ledgerPath,
     outboxPath,
     botStatePath: paths.botStatePath,
+    // 进度扫描的状态账：默认每例一份。共用目录下的同一份会让用例互相决定对方看到的 settledAt
+    // （进度问询的永久抑制戳），从而变成顺序依赖；要换落点就传 paths.progressStatePath。
+    progressStatePath: paths.progressStatePath ?? join(TMP_ROOT, 'notify-' + name + '.progress.json'),
     controllerOf: () => controller as unknown as HostCtx['sessionController'],
     now: () => clock,
     setTimer: (fn, ms) => {
@@ -1092,7 +1095,19 @@ describe('完成回执：落盘与重启补投（receipt outbox）', () => {
 
     await writeOutbox(h.outboxPath, [])
     await h.notifier.reconcile()
-    expect(h.timers.every(timer => timer.cancelled)).toBe(true)
+    // 断言适配（LEAD 2026-12-20 批准，见 apply-summary「改门禁留痕」）：回执账清空不再等于「定时器全摘」——
+    // 台账上 sess-1 还没有终态，进度扫描按 design「三条件全空才摘」继续占着这一个槽，间隔＝扫描节拍。
+    // 被断言的产品语义不变：回执与 deadline 都不再排定时器。
+    // 单槽纪律：新排的唤醒只会更短、不会更长，所以原先那次 deadline 检查（60 秒）照旧在场 ——
+    // 这一单之所以还有定时器，是因为台账上它仍无终态（第三类债），不是因为回执或 deadline。
+    const armed = h.timers.filter(timer => !timer.cancelled)
+    expect(armed).toHaveLength(1)
+    const firedAt = h.timers.indexOf(armed[0])
+    await fire(armed[0])
+    // 假定时器被点过之后仍留在数组里，所以只看「这一条之后新排的、且没被取消的」那一次唤醒。
+    const remaining = h.timers.slice(firedAt + 1).filter(timer => !timer.cancelled)
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].ms).toBe(30 * 60_000)
   })
 
   // 台账里没有这一单 = 孤儿 watch：查满 ORPHAN_WATCH_MAX_CHECKS 次就以 record-gone 关账，
@@ -1253,7 +1268,11 @@ describe('完成回执：接线', () => {
       },
     } as unknown as HostCtx
 
-    const notifier = installDispatchNotify(ctx, { ledger: ledgerPath, quietMs: 1 })
+    const notifier = installDispatchNotify(ctx, {
+      ledger: ledgerPath,
+      quietMs: 1,
+      progressStatePath: join(TMP_ROOT, 'notify-installed.progress.json'),
+    })
     expect(notifier).toBeDefined()
     expect(handlers).toHaveLength(1)
     expect(handlers[0].name).toBe('session/event')
@@ -1263,8 +1282,11 @@ describe('完成回执：接线', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     if (previousOutbox === undefined) delete process.env.DSH_SESSION_CREATE_OUTBOX
     else process.env.DSH_SESSION_CREATE_OUTBOX = previousOutbox
-    expect(prompts).toHaveLength(1)
-    expect((prompts[0].content as { text: string }[])[0].text).toContain('turn 3')
+    // 断言适配（LEAD 2026-12-20 批准）：挂监听那次 reconcile 会顺手做一次进度扫描，按 design
+    // 「空闲超过 30 分钟无终态 → 疑似漏回执」给 seed 出来的旧单发一条探询是合法行为。
+    // 被断言的产品语义不变：回执恰有一条，正文带 turn 3。
+    const receipts = prompts.filter(prompt => (prompt.content as { text: string }[])[0].text.includes('turn 3'))
+    expect(receipts).toHaveLength(1)
   })
 
   /** 构建产物的假宿主：注册表 + 事件面，够 create_session 走完一整单。 */
