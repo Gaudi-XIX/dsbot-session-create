@@ -1,9 +1,12 @@
 // 冒烟测试：加载**构建产物** index.js（不是源码），用假 ctx 验证注册形状与端到端行为。
 // 跑之前先 `bun run build`。宿主 SDK 由 tsconfig paths 指到 test/stubs/dsh-tools.ts。
 // 台账落点被指到 .tmp 下：本测试**不许**碰用户真实的 $DSH_HOME/session-create（见 beforeAll）。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import { apply, inject, name } from '../index.js'
 import { realShapedEvents } from './fixtures/events'
 
@@ -14,7 +17,7 @@ type Spec = {
   execute: (args: Record<string, unknown>, exec?: unknown) => Promise<string>
 }
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('plugin')
 const AMBIENT_LEDGER = join(TMP_ROOT, 'plugin-test-ledger.jsonl')
 const previousLedger = process.env.DSH_SESSION_CREATE_LEDGER
 // 回执落盘账（src/outbox.ts）：apply() 挂完监听会补投一次盘上欠着的回执。冒烟测试把它指到自己的空账上，
@@ -103,9 +106,8 @@ afterAll(async () => {
   else process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS = previousLaunchOptions
   if (previousAutoResume === undefined) delete process.env.DSH_AUTORESUME_DISABLE
   else process.env.DSH_AUTORESUME_DISABLE = previousAutoResume
-  await rm(AMBIENT_LEDGER, { force: true })
-  await rm(AMBIENT_OUTBOX, { force: true })
-  await rm(AMBIENT_LAUNCH_OPTIONS, { force: true })
+  // 自测自清：只删本文件这次运行取的临时根（三本环境账都在它下面）。
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 describe('插件清单', () => {

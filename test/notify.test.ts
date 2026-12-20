@@ -1,9 +1,12 @@
 // 完成回执（2026-10-28）：派出去的会话安静下来后，主动把一条短回执投回派活人的会话。
 // 这里直接测 src/core.ts 的 createDispatchNotifier（注入假定时器，把 120 秒窗口变成确定的一步），
 // 末尾一段测构建产物 index.js 的接线——那一段跑前要先 `bun run build`（与 plugin.test.ts 同口径）。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdir, readdir, rm } from 'node:fs/promises'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
+import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   CONCLUSION_LINE_CLIP,
   ORPHAN_WATCH_MAX_CHECKS,
@@ -22,7 +25,7 @@ import {
 import { RECEIPT_BACKOFF_MS, RECEIPT_MAX_ATTEMPTS, enqueueDeadline, enqueueEntry, readOutbox, receiptIdOf, writeOutbox } from '../src/outbox'
 import { apply as applyBuilt } from '../index.js'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('notify')
 const previousAutoResume = process.env.DSH_AUTORESUME_DISABLE
 
 type Timer = { ms: number; fn: () => void | Promise<void>; cancelled: boolean }
@@ -229,11 +232,8 @@ beforeAll(async () => {
 afterAll(async () => {
   if (previousAutoResume === undefined) delete process.env.DSH_AUTORESUME_DISABLE
   else process.env.DSH_AUTORESUME_DISABLE = previousAutoResume
-  // 自测自清：只删本文件建的台账。
-  const entries = await readdir(TMP_ROOT).catch(() => [] as string[])
-  await Promise.all(
-    entries.filter(entry => entry.startsWith('notify-')).map(entry => rm(join(TMP_ROOT, entry), { force: true, recursive: true })),
-  )
+  // 自测自清：只删本文件这次运行取的临时根。
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 describe('完成回执：投递通道与正文', () => {

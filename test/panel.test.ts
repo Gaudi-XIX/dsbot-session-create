@@ -3,13 +3,16 @@
 // 宿主服务一律走 `ctx.get()` 的宽容路径（与生产同形）。
 // 配置落点一律指到 .tmp 下的临时文件（DSH_SESSION_CREATE_LAUNCH_OPTIONS），跑完清理，
 // 不许碰用户真实的 $DSH_HOME/session-create。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import { LAUNCH_OPTIONS_ENV, LAUNCH_OPTIONS_FILE, loadLaunchConfig } from '../src/config'
 import { FALLBACK_PERMISSION, FALLBACK_PRESET_IDS, PANEL_ROUTE, installPanel } from '../src/panel'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp', 'panel')
+const TMP_ROOT = uniqueTmpRoot('panel')
 let caseRoot: string
 const previousConfigPath = process.env[LAUNCH_OPTIONS_ENV]
 
@@ -65,6 +68,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await rm(caseRoot, { force: true, recursive: true })
+  await rm(TMP_ROOT, { force: true, recursive: true })
   if (previousConfigPath === undefined) delete process.env[LAUNCH_OPTIONS_ENV]
   else process.env[LAUNCH_OPTIONS_ENV] = previousConfigPath
 })

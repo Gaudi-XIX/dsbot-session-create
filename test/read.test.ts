@@ -2,9 +2,12 @@
 // 会话事件形状来自真实存储实测，见 test/fixtures/events.ts 顶部注释。
 // 这里的 ctx 是假的（自造），所以「逻辑对不对」能测；「真宿主里这四件事能不能拿到」测不到，
 // 那一条由 docs/chief-session-create-capability-20261026.md §十一 的「未验项」如实标着。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   LEDGER_MAX_SESSIONS,
   LEDGER_MIN_DEADLINE_SAMPLES,
@@ -31,7 +34,7 @@ import {
 import { RECEIPT_OUTBOX_ENV, RECEIPT_OUTBOX_FILE, writeOutbox, type ReceiptEntry } from '../src/outbox'
 import { realShapedEvents } from './fixtures/events'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('read')
 const AMBIENT_LEDGER = join(TMP_ROOT, 'read-test-ambient.jsonl')
 const previousLedger = process.env.DSH_SESSION_CREATE_LEDGER
 
@@ -44,7 +47,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (previousLedger === undefined) delete process.env.DSH_SESSION_CREATE_LEDGER
   else process.env.DSH_SESSION_CREATE_LEDGER = previousLedger
-  await rm(AMBIENT_LEDGER, { force: true })
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 type PageCall = Record<string, unknown>

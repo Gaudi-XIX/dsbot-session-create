@@ -1,8 +1,11 @@
 // 回执落盘账（src/outbox.ts）：只测数据与 IO 这一层——投递逻辑在 src/core.ts 的 createDispatchNotifier 里，
 // 那部分由 test/notify.test.ts 覆盖。这里钉的是「账怎么写、怎么读、怎么清」的硬口径。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   RECEIPT_BACKOFF_MS,
   RECEIPT_MAX_ATTEMPTS,
@@ -25,7 +28,7 @@ import {
   type ReceiptEntry,
 } from '../src/outbox'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('outbox')
 const OUTBOX_ROOT = join(TMP_ROOT, 'outbox')
 
 function pathFor(name: string): string {
@@ -52,8 +55,8 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  // 自测自清：只删本文件建的账。
-  await rm(OUTBOX_ROOT, { force: true, recursive: true })
+  // 自测自清：只删本文件这次运行取的临时根。
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 describe('回执落盘账：落点与读写', () => {

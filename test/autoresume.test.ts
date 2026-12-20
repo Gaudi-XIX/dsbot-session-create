@@ -1,9 +1,12 @@
 // 宿主启动自检投递（2026-10-28）：判据逐条落在这里。
 // 默认全程用假 fs / 假 controller，绝不真投；只有最后一条用 .tmp 下的真文件验证原子写与读回。
 // 真环境的开关（DSH_AUTORESUME_DISABLE）在 env 里显式给空表，不受外部环境影响。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, readFile as readFileReal, readdir, rm, writeFile as writeFileReal } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   AUTORESUME_ACK_FILE,
   AUTORESUME_ACK_NAME,
@@ -25,7 +28,12 @@ import {
 
 const PENDING = AUTORESUME_PENDING_FILE
 const ACK = AUTORESUME_ACK_FILE
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('autoresume')
+
+afterAll(async () => {
+  // 自测自清：只删本文件这次运行取的临时根。
+  await rm(TMP_ROOT, { force: true, recursive: true })
+})
 
 const POINTER = {
   written_at: '2026-10-28T16:31:00+08:00',

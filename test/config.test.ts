@@ -1,6 +1,9 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   DEFAULT_LAUNCH_CONFIG,
   LAUNCH_OPTIONS_ENV,
@@ -8,7 +11,7 @@ import {
   loadLaunchConfig,
 } from '../src/config'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp', 'config')
+const TMP_ROOT = uniqueTmpRoot('config')
 let caseRoot: string
 
 beforeAll(async () => {
@@ -17,7 +20,8 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await rm(caseRoot, { force: true, recursive: true })
+  // 自测自清：只删本文件这次运行取的临时根（caseRoot 在它下面）。
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 function envOf(configPath: string): NodeJS.ProcessEnv {

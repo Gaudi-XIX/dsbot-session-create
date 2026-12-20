@@ -1,7 +1,10 @@
 // 用假 ctx 跑，不需要宿主：验的是 fail-closed 口径与调用序（文档 §1.2 / §三）。
-import { describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, trimLedger, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
 import { LAUNCH_OPTIONS_ENV } from '../src/config'
 import { RECEIPT_OUTBOX_DISABLE_ENV, RECEIPT_OUTBOX_ENV, RECEIPT_OUTBOX_FILE, enqueueDeadline, readOutbox } from '../src/outbox'
@@ -208,7 +211,7 @@ function fakeCtx(options: {
 }
 
 // 沙箱只允许在插件目录下写（写系统临时目录会被拒 EPERM），所以临时目录放插件内。
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('core')
 const TEST_LEDGER = join(TMP_ROOT, 'core-test-ledger.jsonl')
 
 // 台账隔离（2026-10-26 补）：本文件多数用例不显式传 `ledger`，`defaultLedgerPath()` 会回落到
@@ -216,13 +219,16 @@ const TEST_LEDGER = join(TMP_ROOT, 'core-test-ledger.jsonl')
 // 实测把 49 条测试假记录（sessionId `sess-1`）写进了真台账。放在模块顶层而不是 beforeAll：
 // hook 顺序不再影响隔离；下面 `台账隔离` 那条用例把这条隔离本身锁住。
 process.env.DSH_SESSION_CREATE_LEDGER = TEST_LEDGER
-// 启动配置隔离：不写 env 会在真实 $DSH_HOME/bot/session-create 生成模板。
-process.env[LAUNCH_OPTIONS_ENV] = join(TMP_ROOT, 'core-test-launch-options.json')
 
 async function tempFolder(): Promise<string> {
   await mkdir(TMP_ROOT, { recursive: true })
   return await mkdtemp(join(TMP_ROOT, 'dsc-'))
 }
+
+afterAll(async () => {
+  // 自测自清：只删本文件这次运行取的临时根。
+  await rm(TMP_ROOT, { force: true, recursive: true })
+})
 
 describe('台账隔离', () => {
   test('默认落点必须被指到 .tmp，不得碰用户真实 $DSH_HOME', () => {
@@ -1216,7 +1222,7 @@ describe('launch options：配置层的 permission 也过受限档守卫', () =>
 describe('补话分流：running 走 steer；idle 一律 queue 续投同一会话（终态标记与台账不拦）', () => {
   const opts = { ledger: TEST_LEDGER }
   let caseNo = 0
-  // 台账 append-only、跨用例累积（本文件无 beforeAll/afterAll 清理）：每条用唯一 sessionId，
+  // 台账 append-only、跨用例累积（本文件的 afterAll 只删临时根，用例之间仍累积）：每条用唯一 sessionId，
   // readLedger 按 sessionId 去重只认最后一条，避免历史行互相干扰。
   const uniq = (tag: string) => `idle-resume-${tag}-${Date.now()}-${caseNo++}`
   const seed = (sessionId: string, extra: Partial<DispatchRecord> = {}) =>

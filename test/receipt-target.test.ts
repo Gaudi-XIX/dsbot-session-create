@@ -1,9 +1,13 @@
 // 回执投递目标（2026-12-05）：派单期记 Bot 身份、投递期分层解析、权威才结清、ghost 挂账。
 // 这里直接测 src/core.ts 的 createDispatchNotifier / createSessionIn 与两个解析助手；
 // bot/state.json 一律用本文件自造的夹具（test/../.tmp/receipt-target-*），不读真盘。
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
+
+setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   QUIET_WINDOW_MS,
   appendDispatch,
@@ -25,7 +29,7 @@ import {
   type ReceiptEntry,
 } from '../src/outbox'
 
-const TMP_ROOT = join(import.meta.dir, '..', '.tmp')
+const TMP_ROOT = uniqueTmpRoot('receipt-target')
 
 type Timer = { ms: number; fn: () => void | Promise<void>; cancelled: boolean }
 
@@ -185,10 +189,8 @@ beforeAll(() => {
   mkdirSync(TMP_ROOT, { recursive: true })
 })
 
-afterAll(() => {
-  for (const entry of readdirSync(TMP_ROOT)) {
-    if (entry.startsWith('receipt-target')) rmSync(join(TMP_ROOT, entry), { recursive: true, force: true })
-  }
+afterAll(async () => {
+  await rm(TMP_ROOT, { force: true, recursive: true })
 })
 
 describe('解析：回执目标四层与 Bot 反查', () => {
