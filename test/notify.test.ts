@@ -66,6 +66,11 @@ function outboxFor(name: string): string {
   return join(TMP_ROOT, `notify-${name}.outbox.json`)
 }
 
+/** 非权威路径读的 bot state 落点：指向一个不存在的文件（readBotState 对缺失 / 坏 JSON 一律返回 undefined）。 */
+function botStatePathFor(name: string): string {
+  return join(TMP_ROOT, `notify-${name}.bot-state.json`)
+}
+
 /** 一条台账记录：默认是本插件派出去、且记着派活人的形态。 */
 async function seed(ledgerPath: string, overrides: Partial<DispatchRecord> = {}): Promise<DispatchRecord> {
   const record: DispatchRecord = {
@@ -81,7 +86,7 @@ async function seed(ledgerPath: string, overrides: Partial<DispatchRecord> = {})
   return record
 }
 
-function harness(name: string, scenario: Scenario = {}) {
+function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: string } = {}) {
   const ledgerPath = ledgerFor(name)
   const timers: Timer[] = []
   const prompts: Record<string, unknown>[] = []
@@ -154,6 +159,7 @@ function harness(name: string, scenario: Scenario = {}) {
   const notifier = createDispatchNotifier({
     ledger: ledgerPath,
     outboxPath,
+    botStatePath: paths.botStatePath,
     controllerOf: () => controller as unknown as HostCtx['sessionController'],
     now: () => clock,
     setTimer: (fn, ms) => {
@@ -1459,6 +1465,32 @@ describe('双实例并发投同一张回执只出一条通知', () => {
     const rawNotifiedLines = rawLedger.split(String.fromCharCode(10)).filter(line => line.includes('"notifiedAt"')).length
     console.log('DUAL promptCallCount=', promptCallCount, 'deliveredCount=', deliveredCount, 'rawNotifiedLines=', rawNotifiedLines)
   })
+})
+
+describe('非权威投递路径的稳定键（ghost / legacy）', () => {
+  const shapes = [
+    { label: 'ghost（Bot 身份已知、目标非权威）', suffix: 'ghost', overrides: { dispatcherBotId: 'bot-gone' } },
+    { label: 'legacy（Bot 身份未知）', suffix: 'legacy', overrides: {} },
+  ]
+
+  for (const shape of shapes) {
+    test(`${shape.label}：requestId 是 sess-1@2000000，两实例相等`, async () => {
+      const a = harness(`nonauth-${shape.suffix}-a`, {}, { botStatePath: botStatePathFor(`nonauth-${shape.suffix}-a`) })
+      const b = harness(`nonauth-${shape.suffix}-b`, {}, { botStatePath: botStatePathFor(`nonauth-${shape.suffix}-b`) })
+      await seed(a.ledgerPath, shape.overrides)
+      await seed(b.ledgerPath, shape.overrides)
+      await endTurn(a.notifier, 1)
+      await endTurn(b.notifier, 1)
+      await fire(a.timers[0])
+      await fire(b.timers[0])
+      expect(a.prompts).toHaveLength(1)
+      expect(b.prompts).toHaveLength(1)
+      // harness 的 clock 初值是 2_000_000，turn/end 时 endTime = now()，本用例不再推进时钟，
+      // 故稳定键第二段恒为 2000000。写死字面量而不调 receiptIdOf() 反算：实现侧被换成 randomUUID() 时这条必须红。
+      expect(a.prompts[0].requestId).toBe('sess-1@2000000')
+      expect(b.prompts[0].requestId).toBe('sess-1@2000000')
+    })
+  }
 })
 
 describe('结局回执：不读正文、幂等与补投', () => {

@@ -85,9 +85,9 @@ export function deadlineIdOf(sessionId: string): string {
   return `${sessionId}@deadline`
 }
 
-/** 去重键：同一单（会话）同一段终态（消息序号）只记一条。 */
-export function receiptIdOf(sessionId: string, headSeq: number): string {
-  return `${sessionId}@${headSeq}`
+/** 去重键：同一单（会话）同一段终态只记一条。第二段按调用路径取事件序号或收口时刻。 */
+export function receiptIdOf(sessionId: string, terminalKey: number): string {
+  return `${sessionId}@${terminalKey}`
 }
 
 /**
