@@ -3659,8 +3659,8 @@ function presetFieldOptions(presets) {
   const specials = [
     {
       value: PRESET_DEFAULT_MARK,
-      label: "按任务自动判定（auto，缺省）",
-      note: "不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。"
+      label: "auto（缺省：不预设固定档）",
+      note: "不预设固定档：由派单方读 create_session 工具描述里宿主提供的各档名称与说明，自行选择（插件不替你判定选哪档）；缺省或 auto＝取宿主当前默认档。"
     },
     {
       value: PRESET_HOST_MARK,
@@ -4038,6 +4038,75 @@ function installPanel(ctx) {
   } catch {}
 }
 
+// src/preset-prompt.ts
+function nonEmpty(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+function toPresetEntries(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const entries = [];
+  for (const item of raw) {
+    const record = item;
+    const id = nonEmpty(record?.id);
+    if (id === undefined)
+      continue;
+    const entry = { id };
+    const pname = nonEmpty(record?.name);
+    if (pname !== undefined)
+      entry.name = pname;
+    const pdesc = nonEmpty(record?.description);
+    if (pdesc !== undefined)
+      entry.description = pdesc;
+    if (record?.broken !== undefined)
+      entry.broken = record.broken;
+    entries.push(entry);
+  }
+  return entries;
+}
+function formatPresetPrompt(entries) {
+  const usable = entries.filter((entry) => entry.broken === undefined);
+  const broken = entries.filter((entry) => entry.broken !== undefined);
+  const lines = [
+    "选档（preset）：由派单方自己判断——插件不替你选。下面是这个宿主此刻可用的 agent 预设，读它们的名称与说明，挑最贴合这张卡的一项，显式传给 `preset`："
+  ];
+  if (usable.length === 0) {
+    lines.push("- （宿主此刻没有报告任何可用的档）");
+  } else {
+    for (const entry of usable) {
+      const label = entry.name === undefined ? entry.id : `${entry.id}（${entry.name}）`;
+      lines.push(entry.description === undefined ? `- ${label}` : `- ${label}：${entry.description}`);
+    }
+  }
+  if (broken.length > 0) {
+    lines.push(`以下档宿主已标记损坏、跑不起来，不要选：${broken.map((entry) => entry.id).join("、")}`);
+  }
+  lines.push("不传 `preset`（或传 `auto`）＝不替你选，取宿主当前默认档。");
+  return lines.join(`
+`);
+}
+function fallbackPresetPrompt(reason) {
+  const head = "选档（preset）：由派单方自己判断——插件不替你选。这个宿主此刻没有给出可读的 agent 预设清单，请按这张卡要干什么自行决定 `preset`（传一个档名），或传 `auto` 取宿主默认档。";
+  return reason === undefined ? head : `${head}（读取失败：${reason}）`;
+}
+async function loadPresetPrompt(services) {
+  const registry = services.agentPresets;
+  if (typeof registry?.list !== "function") {
+    return { prompt: fallbackPresetPrompt("宿主没有 agentPresets.list"), source: "fallback" };
+  }
+  try {
+    const raw = await registry.list();
+    const entries = toPresetEntries(raw);
+    if (entries.length === 0) {
+      return { prompt: fallbackPresetPrompt("宿主返回的档清单为空或是认不出的形状"), source: "fallback" };
+    }
+    return { prompt: formatPresetPrompt(entries), source: "host" };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { prompt: fallbackPresetPrompt(reason), source: "fallback" };
+  }
+}
+
 // src/index.ts
 var name = "session-create";
 var inject = ["tools"];
@@ -4045,7 +4114,7 @@ var output = {
   schema: { type: "string" },
   render: (_args, value) => [{ type: "text", text: String(value) }]
 };
-var CREATE_DESCRIPTION = [
+var CREATE_DESCRIPTION_BASE = [
   "Start a new Session in a DSH workspace or an existing working folder you name, and deliver one prompt into it.",
   "Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (any existing folder).",
   "A `folder` Session joins no DSH workspace, so the user's project list stays as it is; a `workspace` Session shows up under that workspace.",
@@ -4055,15 +4124,18 @@ var CREATE_DESCRIPTION = [
   "Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.",
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
   "The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this."
-].join(" ") + `
-` + [
-  "选档判据（唯一一条）：这张卡要不要动 DSH 本身——插件 / 宿主 / preset / 技能正文 / 客户端——要 → `cordis`；不要 → `standard`。",
+].join(" ");
+var DISPATCH_CHECKLIST = [
   "派会话前先自问三句：",
   "① 要落盘还是回传？落盘就在 prompt 里写死输出路径，只回摘要+路径。",
   "② 只有 Main Bot 能派吗？（值不值得做／范围多大／谁收口提交——三条不全就别派，交清单给 Main Bot）",
   "③ 派出去就管到底：prompt 写清终点（改完→测过→本地 commit），不许写「先别提交」。"
 ].join(`
 `);
+function createDescription(presetPrompt) {
+  return [CREATE_DESCRIPTION_BASE, presetPrompt, DISPATCH_CHECKLIST].join(`
+`);
+}
 var MESSAGE_DESCRIPTION = [
   "Send one more message into a Session that already exists, by its session id. No new Session is created.",
   "This is how a dispatch that is already running gets corrected or added to, and how an idle Session is resumed in place without replaying its whole history into a new one.",
@@ -4125,6 +4197,17 @@ function formatMessage(result) {
   ].join(`
 `);
 }
+async function refreshCreateDescription(tool, ctx, state) {
+  if (state.enriched)
+    return;
+  try {
+    const { prompt, source } = await loadPresetPrompt(resolveServices(ctx));
+    if (source !== "host")
+      return;
+    tool.description = createDescription(prompt);
+    state.enriched = true;
+  } catch {}
+}
 function apply(ctx) {
   const services = resolveServices(ctx);
   const seen = preflight(services);
@@ -4136,9 +4219,10 @@ function apply(ctx) {
   console.log(seenMessage.length === 0 ? "[dsbot-session-create] loaded; the host services session_message needs were all present at load." : `[dsbot-session-create] loaded; at load MISSING for session_message: ${seenMessage.join(", ")} (the tool re-checks on every call)`);
   console.log(seenOptions.length === 0 ? "[dsbot-session-create] loaded; the host services the session options need were all present at load." : `[dsbot-session-create] loaded; at load MISSING for session options: ${seenOptions.join(", ")} (create_session re-checks on every call)`);
   const register = services.tools?.register?.bind(services.tools);
-  register?.(defineTool({
+  const presetState = { enriched: false };
+  const createTool = defineTool({
     name: "create_session",
-    description: CREATE_DESCRIPTION,
+    description: createDescription(fallbackPresetPrompt()),
     parameters: {
       title: { type: "string", required: true, description: "Name of the new Session, as it shows in the user's session list." },
       prompt: { type: "string", required: true, description: "The message delivered into the new Session." },
@@ -4155,6 +4239,8 @@ function apply(ctx) {
     },
     output,
     async execute(args, exec) {
+      if (!presetState.enriched)
+        refreshCreateDescription(createTool, ctx, presetState);
       try {
         const result = await createSessionIn(resolveServices(ctx), args, { dispatcherSessionId: dispatcherSessionOf(exec) });
         const renameNote = result.renamed ? "" : " (the host would not rename it, so it keeps its default title)";
@@ -4194,7 +4280,8 @@ function apply(ctx) {
         return `Could not start the Session: ${reason}`;
       }
     }
-  }));
+  });
+  register?.(createTool);
   register?.(defineTool({
     name: "read_session_transcript",
     description: READ_DESCRIPTION,
@@ -4271,6 +4358,7 @@ function apply(ctx) {
       }
     }
   }));
+  refreshCreateDescription(createTool, ctx, presetState);
   installPanel(ctx);
   installDispatchNotify(ctx);
   installAutoResume(ctx);

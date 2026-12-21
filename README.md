@@ -73,7 +73,7 @@ list_dispatched_sessions(limit?, all?)
 
 #### agent 预设与能力面（`requires`）
 
-档位不再是从配置里读死再原样下发，判据只有一条：**这张卡要不要动 DSH 本身**（插件、宿主、preset、技能正文、客户端）——要 → `cordis`；不要 → `standard`。判据写在 `create_session` 的工具描述里，由派单方读卡执行；插件看不到卡面，所以不做自动判定，「按任务自动判定」＝ `auto` ＝不预设固定档。
+档位不再是从配置里读死再原样下发。插件不替派单方判定选哪一档：`create_session` 的工具描述里会动态列出这个宿主此刻可用的各档（id、名称、说明——取自宿主 `agentPresets.list()`），损坏的档会被剔除，由派单方按卡自行挑一个显式传 `preset`。缺省或 `auto`＝不预设固定档、取当前宿主默认档。
 
 `preset` 三种写法（`launch-options.json` 的 `preset` 同义）：
 

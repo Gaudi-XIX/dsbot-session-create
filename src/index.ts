@@ -30,6 +30,7 @@ import {
   type ReadArgs,
   type Transcript,
 } from './core'
+import { fallbackPresetPrompt, loadPresetPrompt } from './preset-prompt'
 
 export const name = 'session-create'
 export const inject = ['tools']
@@ -39,7 +40,7 @@ const output = {
   render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
 }
 
-const CREATE_DESCRIPTION = [
+const CREATE_DESCRIPTION_BASE = [
   'Start a new Session in a DSH workspace or an existing working folder you name, and deliver one prompt into it.',
   'Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (any existing folder).',
   'A `folder` Session joins no DSH workspace, so the user\'s project list stays as it is; a `workspace` Session shows up under that workspace.',
@@ -49,13 +50,18 @@ const CREATE_DESCRIPTION = [
   'Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.',
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
   'The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this.',
-].join(' ') + '\n' + [
-  '选档判据（唯一一条）：这张卡要不要动 DSH 本身——插件 / 宿主 / preset / 技能正文 / 客户端——要 → `cordis`；不要 → `standard`。',
+].join(' ')
+
+const DISPATCH_CHECKLIST = [
   '派会话前先自问三句：',
   '① 要落盘还是回传？落盘就在 prompt 里写死输出路径，只回摘要+路径。',
   '② 只有 Main Bot 能派吗？（值不值得做／范围多大／谁收口提交——三条不全就别派，交清单给 Main Bot）',
   '③ 派出去就管到底：prompt 写清终点（改完→测过→本地 commit），不许写「先别提交」。',
 ].join('\n')
+
+function createDescription(presetPrompt: string): string {
+  return [CREATE_DESCRIPTION_BASE, presetPrompt, DISPATCH_CHECKLIST].join('\n')
+}
 
 const MESSAGE_DESCRIPTION = [
   'Send one more message into a Session that already exists, by its session id. No new Session is created.',
@@ -128,6 +134,23 @@ function formatMessage(result: MessageResult): string {
   ].join('\n')
 }
 
+// 把宿主当前可用的档拼进工具描述；读不到就保留注册时的通用文案，不抛、不重试风暴。
+async function refreshCreateDescription(
+  tool: { description?: string },
+  ctx: HostCtx,
+  state: { enriched: boolean },
+): Promise<void> {
+  if (state.enriched) return
+  try {
+    const { prompt, source } = await loadPresetPrompt(resolveServices(ctx))
+    if (source !== 'host') return
+    tool.description = createDescription(prompt)
+    state.enriched = true
+  } catch {
+    /* 回退到注册时的通用文案；不让后台刷新影响加载 */
+  }
+}
+
 export function apply(ctx: HostCtx): void {
   // 启动日志只报「加载那一刻看到了什么」——纯诊断信息。
   // 工具执行路径**不**复用这里的结果：本插件只 inject `tools`，宿主不会为另外几个服务等待就绪
@@ -166,10 +189,10 @@ export function apply(ctx: HostCtx): void {
   // 宿主保证它就绪；仍走 resolveServices 以保留 ctx.get 回退路径）。
   const register = services.tools?.register?.bind(services.tools)
 
-  register?.(
-    defineTool({
+  const presetState = { enriched: false }
+  const createTool = defineTool({
       name: 'create_session',
-      description: CREATE_DESCRIPTION,
+      description: createDescription(fallbackPresetPrompt()),
       parameters: {
         title: { type: 'string', required: true, description: 'Name of the new Session, as it shows in the user\'s session list.' },
         prompt: { type: 'string', required: true, description: 'The message delivered into the new Session.' },
@@ -186,6 +209,7 @@ export function apply(ctx: HostCtx): void {
       },
       output,
       async execute(args: CreateArgs, exec?: unknown) {
+        if (!presetState.enriched) void refreshCreateDescription(createTool, ctx, presetState)
         try {
           // 派活人的会话 id 从工具执行上下文取（ds-bot 的形状是 exec.agent.session.id），
           // 记进台账：派出去的会话安静下来后，回执按这个地址投回去（core.installDispatchNotify）。
@@ -234,8 +258,8 @@ export function apply(ctx: HostCtx): void {
           return `Could not start the Session: ${reason}`
         }
       },
-    }),
-  )
+  })
+  register?.(createTool)
 
   register?.(
     defineTool({
@@ -325,6 +349,10 @@ export function apply(ctx: HostCtx): void {
       },
     }),
   )
+
+  // 动态选档提示词：注册时放通用文案；随后异步读宿主 agentPresets.list()，把此刻可用档回填进工具描述。
+  // apply 仍同步；读不到清单就保留通用文案（通用文案本身不含任何档名判断）。
+  void refreshCreateDescription(createTool, ctx, presetState)
 
   // 回执：监听宿主的会话事件面（turn/start · turn/end），只认台账里本插件派出去的会话。
   // 完成回执：安静满 120 秒、宿主复核为 idle、它自己派的活都停了，**且被派会话最终答复里有终态标记**时，

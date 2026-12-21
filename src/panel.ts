@@ -342,8 +342,8 @@ function presetFieldOptions(presets: FieldOption[]): FieldOption[] {
   const specials: FieldOption[] = [
     {
       value: PRESET_DEFAULT_MARK,
-      label: '按任务自动判定（auto，缺省）',
-      note: '不预设固定档：派单方按判据决定——这张卡要动 DSH 本身（插件、宿主、preset、技能正文、客户端）→ cordis，否则 standard。',
+      label: 'auto（缺省：不预设固定档）',
+      note: '不预设固定档：由派单方读 create_session 工具描述里宿主提供的各档名称与说明，自行选择（插件不替你判定选哪档）；缺省或 auto＝取宿主当前默认档。',
     },
     {
       value: PRESET_HOST_MARK,
