@@ -239,7 +239,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 - **还在等自己派的活就不算收口**：台账里 `dispatcherSessionId` 指向它、宿主又报着没停的子会话，说明它是在等它们（`firstBusyChild`，门三）。等的时候不投；子会话停下、它被叫醒再跑一轮、这一轮没有在跑的子会话，才投。
 - **正常收尾无标记一律不投**：既包括「这一轮干完了、还在等自己派出去的活」，也包括「忘了写标记」；正文中间引用标记同样不算（只认末尾）。另外，`page` 不在宿主服务面、`page` 抛错或超时、拿不到 `seq`、末条 `assistant` 正文为空——都发声一行日志后**不投**（异常收尾不受这条约束：它的结论来自 `reason`，正文只用来带一行「可能不完整的末行输出」）。宁可漏一条，也不投一条假回执。
 
-- **派活方已读过终态就不再重投**：投回执前先比对台账里这一单的 `lastReadSeq`（派活方上次读到的事件序号）与子会话终态位置（headSeq）。若派活方在子会话运行期间已主动调用 `read_session_transcript` 读到了终态（`lastReadSeq >= headSeq`），说明它已经看到结论，插件随即跳过这一次重复回执、不再往派活方队列塞旁路通知，并记下 `notifiedAt` 收口——堵住「先手动读到结论、稍后又收一遍回执」的双重事故。只有读到终态位置才算数，只读到中间过程仍照常投递。
+- **派活方已读过终态就不再重投**：投回执前先比对台账里这一单的 `lastReadSeq`（派活方上次读到的事件序号）与子会话终态位置（headSeq）。若派活方在子会话运行期间已主动调用 `read_session_transcript` 读到了终态（`lastReadSeq >= headSeq`），说明它已经看到结论，插件随即跳过这一次重复回执、不再往派活方队列塞旁路通知，并记下 `notifiedAt` 收口——堵住「先手动读到结论、稍后又收一遍回执」的双重事故。只有读到终态位置才算数，只读到中间过程仍照常投递。（这一步只对能读到终态消息的完成回执成立：读不到回复的记废与结局回执不套此门。）
 
 回执走 `queue` 不走 `steer`：它是给派活人的旁路通报，排到下一轮，不去打断他手头正在跑的那一轮。
 
@@ -259,8 +259,8 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 - **落点**：与派送台账**同目录**的 `receipt-outbox.json`（跟着台账走，见下条两个 env）。整份文件是一个 `ReceiptEntry[]`，原子替换写入（`tmp` + `rename`），不会出现半截账。
 - **两个 env**：`DSH_SESSION_CREATE_OUTBOX` 覆盖落点路径；`DSH_SESSION_CREATE_OUTBOX_DISABLE=1` 关掉记账（投递照旧，只是重启后不再补投）。
-- **记什么**：`receiptId`、`sessionId`、`headSeq`（终态消息的事件序号）、`dispatcherSessionId`、`dispatcherBotId`、`deliveredTo`、`ghostDeliveredAt`、`returnTo`、`mark`、`turn`、`reason`、`endTime`、`status`（`pending` / `delivered` / `abandoned`）、`attempts`、`createdAt`、`lastAttemptAt`、`deliveredAt`、`closedAt`、`abandonedReason`。
-- **去重键 `receiptId = <sessionId>@<headSeq>`**：同一段终态，无论在内存里重试几次、宿主重启后重扫几次，读到的都是同一条 assistant 消息、同一个 seq，天然幂等——不需要额外的时间窗去重。
+- **记什么**：`receiptId`、`sessionId`、`headSeq`（回执去重键第二分量：能读到终态消息时是该消息事件序号；读不到时是收口时刻 `endTime` 毫秒）、`dispatcherSessionId`、`dispatcherBotId`、`deliveredTo`、`ghostDeliveredAt`、`returnTo`、`mark`、`turn`、`reason`、`endTime`、`status`（`pending` / `delivered` / `abandoned`）、`attempts`、`createdAt`、`lastAttemptAt`、`deliveredAt`、`closedAt`、`abandonedReason`。
+- **去重键 `receiptId = <sessionId>@<headSeq>`（第二分量混合单位）**：能读到终态 assistant 回复的收口账（有标记的完成回执、末条无标记的记废），第二分量是该条消息的事件序号——同一段终态无论在内存里重试几次、重启重扫几次，读到的都是同一条 assistant 消息、同一个 seq，天然幂等；读不到回复的记废与异常收尾的结局账，第二分量是收口时刻 `endTime`（毫秒），重启重扫拿不到同一时刻，跨进程幂等靠进程内 `endingSent` 兜底（见上一节结局回执的已知残留）。两类各自稳定，不需要额外时间窗去重。
 - **记账点前移到 `turn/end`**：不等 120 秒静默窗口。崩溃窗口从「整整一个静默期」缩到「一次 page 读取」，并且「欠不欠」与「能不能投」解耦——门四之后的任何一道门失败都不再丢账。
 - **重启补投的触发点只有一处**：`installDispatchNotify()` 挂完 `session/event` 监听立刻 `reconcile()` 扫一遍盘（重试另有独立的单槽定时器回调，不算补投触发点）。进程刚起时内存里没有任何待投状态，这是唯一能重建它的时机。
 - **收口口径**：投出去了就 `delivered`；派活方没了/自派自就 `abandoned (dispatcher-gone)`；同会话来了新终态、旧账被顶掉就 `abandoned (superseded)`；重试 40 次用尽就 `abandoned (max-attempts)`；台账里已经没有这一单、连查 5 次仍未出现就 `abandoned (record-gone)`；台账修剪丢弃的欠回执行也补一条 `abandoned (record-gone)`（见下条「台账修剪时的记废补账」）。派活方**已读**不是 abandoned——账上照 `delivered` 收口。
