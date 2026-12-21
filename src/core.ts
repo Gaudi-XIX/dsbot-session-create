@@ -4,6 +4,7 @@
 //   ② 派送时把会话 ID 写进台账；事后用同一个 ID 读回该会话的转写（用户 2026-10-26 要求）。
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { installSlot, peekSlot, peekSlotKey, readThrough, type StatKey } from './file-cache'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -1304,17 +1305,36 @@ type BotStateEntry = { id?: unknown; name?: unknown; sessionId?: unknown; segmen
 
 type BotState = { bots: Record<string, BotStateEntry> }
 
-/** state.json 读不出来（不存在 / 坏 JSON / bots 形状不对）一律 undefined，绝不抛。 */
+const BOT_STATE_SLOT = 'bot-state'
+
+/**
+ * state.json 读不出来（不存在 / 坏 JSON / bots 形状不对）一律 undefined，绝不抛。
+ * 走 stat 键缓存：一次进度扫描里多个派单方共用同一份读结果，文件没变时只剩一次 stat。
+ * 解析失败返回 undefined 且**不装槽**——坏 JSON 不许被缓存粘住（否则修好文件也读不到新内容）。
+ */
 async function readBotState(path: string): Promise<BotState | undefined> {
   try {
-    const raw = await readFile(path, 'utf8')
-    const parsed = JSON.parse(raw) as { bots?: unknown }
-    const bots = parsed?.bots
-    if (typeof bots !== 'object' || bots === null || Array.isArray(bots)) return undefined
-    return { bots: bots as Record<string, BotStateEntry> }
+    return await readThrough<BotState>(BOT_STATE_SLOT, path, raw => {
+      try {
+        const parsed = JSON.parse(raw) as { bots?: unknown }
+        const bots = parsed?.bots
+        if (typeof bots !== 'object' || bots === null || Array.isArray(bots)) return undefined
+        return { bots: bots as Record<string, BotStateEntry> }
+      } catch {
+        return undefined
+      }
+    })
   } catch {
+    // 读不出来（权限、路径是目录、盘掉线）与以前一样按「没有状态」处理，绝不抛。
     return undefined
   }
+}
+
+type BotStateOpts = { botStatePath?: string; env?: Record<string, string | undefined>; home?: string; botState?: BotState }
+
+/** 一次读、多批用：调用方（runProgressScan）先读一次再传下去。 */
+async function loadBotState(opts: BotStateOpts): Promise<BotState | undefined> {
+  return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
 }
 
 function botLabelOf(botId: string | undefined, botName: string | undefined): string {
@@ -1338,11 +1358,11 @@ function botNameOf(bot: BotStateEntry | undefined, fallbackId: string): string {
  */
 export async function resolveBotOfSession(
   sessionId: string,
-  opts: { botStatePath?: string; env?: Record<string, string | undefined>; home?: string } = {},
+  opts: BotStateOpts = {},
 ): Promise<{ botId: string; botName: string; sessionId: string; matchedBy: 'current' | 'segments' } | undefined> {
   const wanted = (sessionId ?? '').trim()
   if (wanted === '') return undefined
-  const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
+  const state = opts.botState ?? (await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home)))
   if (state === undefined) return undefined
   const bots = Object.entries(state.bots).filter(([, bot]) => typeof bot === 'object' && bot !== null)
   for (const [botId, bot] of bots) {
@@ -1384,12 +1404,12 @@ export type DispatcherTarget = {
  */
 export async function resolveDispatcherTarget(
   record: { dispatcherSessionId?: unknown; dispatcherBotId?: unknown },
-  opts: { botStatePath?: string; env?: Record<string, string | undefined>; home?: string } = {},
+  opts: BotStateOpts = {},
 ): Promise<DispatcherTarget> {
   const ledgerId = typeof record?.dispatcherSessionId === 'string' ? record.dispatcherSessionId : ''
   const recordedBotId = typeof record?.dispatcherBotId === 'string' ? record.dispatcherBotId : ''
   if (recordedBotId !== '') {
-    const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
+    const state = opts.botState ?? (await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home)))
     const bot = state?.bots[recordedBotId]
     const current = currentSessionOf(bot)
     if (bot !== undefined && typeof bot === 'object' && current !== '') {
@@ -1481,36 +1501,21 @@ async function withLedgerLock<T>(ledgerPath: string, task: () => Promise<T>): Pr
   return next
 }
 
-/** 追加一条派送记录。文件不存在就建目录再建文件。追加后顺手做一次台账修剪（阈值内零成本；失败不连累派送）。 */
-export async function appendDispatch(ledgerPath: string, record: DispatchRecord): Promise<void> {
-  await withLedgerLock(ledgerPath, async () => {
-    await mkdir(dirname(ledgerPath), { recursive: true })
-    await appendFile(ledgerPath, `${JSON.stringify(record)}\n`, 'utf8')
-    try {
-      await trimLedgerLocked(ledgerPath)
-    } catch {
-      /* 修剪是维护动作：读不出来、写不进去都如实放过，派送主链路照常。 */
-    }
-  })
-}
+// ---------------------------------------------------------------------------
+// 台账读缓存（stat 键槽）与「已读/已通知」合并写队列
+//
+// 台账是进程里最热的读点：每读一次转写就 markRead 一次，而 markRead 以前要整份 readFile +
+// 逐行 JSON.parse，再走 appendDispatch 的同步 trim（trim 自己又读一遍台账与回执账）。
+// 现在读侧只有一次 stat（文件没变就直返上次解析结果），写侧只改内存、600 ms 一拍合并落盘。
+// ---------------------------------------------------------------------------
 
-/**
- * 读台账，按会话去重（同一 ID 只留最后一条），返回按派送时间升序的列表（最旧在前）。
- * 坏行跳过：台账是日志，坏一行不该让整条线读不出来。
- *
- * **文件不存在**与**文件读不出来**是两件事，必须分开（Truth-Guard 闸门二退回 2，2026-10-26）：
- * 前者意味着「一单都还没派送过」，返回空是对的；后者（权限、被占用、路径其实是个目录、盘掉线）
- * 若也当成空，调用方就会说出一句与事实相反的话——「还没派送过」，用户会以为活根本没派出去。
- * 所以非 ENOENT 一律如实抛出，由上层把原因带给用户。
- */
-export async function readLedger(ledgerPath: string): Promise<DispatchRecord[]> {
-  let text: string
-  try {
-    text = await readFile(ledgerPath, 'utf8')
-  } catch (error) {
-    if ((error as { code?: unknown } | null)?.code === 'ENOENT') return []
-    throw new SessionCreateError('ledger-unreadable', `the dispatch ledger ${ledgerPath} exists but could not be read (${reasonOf(error)}).`)
-  }
+const LEDGER_SLOT = 'ledger'
+
+/** 槽值：`records` 恒按 `dispatchedAt` 升序，`index` 与它是同一批对象的引用，写者必须同时维护两者。 */
+type LedgerSlotValue = { records: DispatchRecord[]; index: Map<string, DispatchRecord> }
+
+/** 台账解析：坏行跳过、同会话只留最后一条、按派送时间升序（读路径的唯一口径）。 */
+function parseLedger(text: string): LedgerSlotValue {
   const bySession = new Map<string, DispatchRecord>()
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
@@ -1526,7 +1531,183 @@ export async function readLedger(ledgerPath: string): Promise<DispatchRecord[]> 
   // 按派送时间升序（同一时间保持原有先后，Array.sort 是稳定的）。append 顺序与时间一致时等价，
   // 但时间更权威：同一会话被重复派送时，先出现的旧记录不该压过后来那一单。
   records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0))
-  return records
+  return { records, index: new Map(records.map(record => [record.sessionId, record])) }
+}
+
+/** 把一条记录写进槽：同会话替换原槽位后统一按 `dispatchedAt` 重排（100 条量级，代价可忽略）。 */
+function putRecordInSlot(slot: LedgerSlotValue, record: DispatchRecord): void {
+  const existing = slot.index.get(record.sessionId)
+  if (existing === undefined) {
+    slot.records.push(record)
+  } else {
+    const position = slot.records.indexOf(existing)
+    if (position >= 0) slot.records[position] = record
+  }
+  slot.records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0))
+  slot.index.set(record.sessionId, record)
+}
+
+/** 合并写队列：每台账一份 `Map<sessionId, record>`（后写覆盖前写，同会话多次标记天然合并）。 */
+const pendingMarks = new Map<string, Map<string, DispatchRecord>>()
+const ledgerTicks = new Map<string, ReturnType<typeof setTimeout>>()
+/** 冷启动后已经建过槽的台账：第一次 append 挂一拍异步建槽，之后不再每次都挂。 */
+const ledgerBootstrapped = new Set<string>()
+
+/** 标记落盘窗口：默认 600 ms（报告口径 500 ms–2 s 的中值），env 可覆盖。 */
+export const MARK_FLUSH_ENV = 'DSH_SESSION_CREATE_MARK_FLUSH_MS'
+export const DEFAULT_MARK_FLUSH_MS = 600
+/** 窗口夹取区间：低于 100 ms 等于每标记一次系统调用，高于 5000 ms 硬杀丢的标记太多。 */
+export const MARK_FLUSH_MIN_MS = 100
+export const MARK_FLUSH_MAX_MS = 5000
+
+export function markFlushMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = (env[MARK_FLUSH_ENV] ?? '').trim()
+  if (raw === '') return DEFAULT_MARK_FLUSH_MS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) return DEFAULT_MARK_FLUSH_MS
+  return Math.min(MARK_FLUSH_MAX_MS, Math.max(MARK_FLUSH_MIN_MS, Math.trunc(parsed)))
+}
+
+function unrefTimer(handle: ReturnType<typeof setTimeout>): void {
+  ;(handle as unknown as { unref?: () => void }).unref?.()
+}
+
+/** 挂一拍合并写节拍（同一台账同时只有一个）。定时器 unref，不拦进程退出。 */
+function armLedgerTick(ledgerPath: string): void {
+  if (ledgerTicks.has(ledgerPath)) return
+  const handle = setTimeout(() => {
+    ledgerTicks.delete(ledgerPath)
+    void runLedgerMaintenance(ledgerPath).catch((error: unknown) => {
+      console.warn(`[dsbot-session-create] the ledger maintenance tick for ${ledgerPath} failed (${reasonOf(error)}).`)
+    })
+  }, markFlushMs())
+  unrefTimer(handle)
+  ledgerTicks.set(ledgerPath, handle)
+}
+
+function disarmLedgerTick(ledgerPath: string): void {
+  const handle = ledgerTicks.get(ledgerPath)
+  if (handle === undefined) return
+  clearTimeout(handle)
+  ledgerTicks.delete(ledgerPath)
+}
+
+/** 把队列里的标记一次 append 落盘。失败保留队列、记一行声，下一拍重试。 */
+async function flushMarksLocked(ledgerPath: string): Promise<void> {
+  const queue = pendingMarks.get(ledgerPath)
+  if (queue === undefined || queue.size === 0) return
+  const value = peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)
+  const key = peekSlotKey(LEDGER_SLOT, ledgerPath)
+  // 待写标记若已被后续同会话 appendDispatch 覆盖，以槽内当前记录为准：否则文件末行会退回旧版本，
+  // 与已按新记录重排的缓存视图不一致。
+  const batch = [...queue.entries()]
+  const records = batch.map(([, record]) => value?.index.get(record.sessionId) ?? record)
+  const text = records.map(record => `${JSON.stringify(record)}\n`).join('')
+  try {
+    await appendFile(ledgerPath, text, 'utf8')
+  } catch (error) {
+    console.warn(`[dsbot-session-create] ${queue.size} ledger mark(s) could not be written to ${ledgerPath} (${reasonOf(error)}); they stay queued for the next flush.`)
+    armLedgerTick(ledgerPath)
+    return
+  }
+  // 只清掉本批次里仍是同一记录对象的键：append 挂起期间新入队的标记属于下一批，不能被顺手删掉。
+  for (const [sessionId, record] of batch) {
+    if (queue.get(sessionId) === record) queue.delete(sessionId)
+  }
+  if (queue.size === 0) pendingMarks.delete(ledgerPath)
+  if (value !== undefined && key !== undefined) {
+    // 槽里那批记录已经是队列里最新的版本（进队时就地替换过），装槽只需按字节增量校验。
+    await installSlot(LEDGER_SLOT, ledgerPath, value, key.size + Buffer.byteLength(text))
+  } else {
+    // 冷启动没有槽：flush 完再读一次，建槽的同时把刚写的行读进来。
+    await readLedger(ledgerPath)
+  }
+}
+
+/** 节拍内的按需修剪（自己持写锁；调用方不要已经握着锁）。 */
+async function trimLedgerOnTick(ledgerPath: string): Promise<void> {
+  try {
+    await withLedgerLock(ledgerPath, () => trimLedgerLocked(ledgerPath))
+  } catch (error) {
+    // 修剪是维护动作：读不出来、写不进去都如实放过，派送主链路照常（与旧 appendDispatch 里的 try/catch 同口径）。
+    console.warn(`[dsbot-session-create] the dispatch ledger ${ledgerPath} could not be trimmed (${reasonOf(error)}).`)
+  }
+}
+
+/**
+ * 一拍维护：先落标记；再保证槽存在（只 append 不标记的进程靠这一步拿到 index）；
+ * 最后按 `index.size > LEDGER_MAX_SESSIONS` 修剪——语义与原来的「每次追加都 trim」一样，只是时机换到节拍上。
+ * 本身不持写锁：每一步各自取锁，避免与 trimLedger 的锁嵌套。
+ */
+async function runLedgerMaintenance(ledgerPath: string): Promise<void> {
+  await withLedgerLock(ledgerPath, () => flushMarksLocked(ledgerPath))
+  ledgerBootstrapped.add(ledgerPath)
+  await readLedger(ledgerPath)
+  const value = peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)
+  if (value === undefined || value.index.size <= LEDGER_MAX_SESSIONS) return
+  await trimLedgerOnTick(ledgerPath)
+}
+
+/**
+ * 把队列里还没落盘的「已读/已通知」标记立刻写完（收口、测试与 `trimLedger` 前置用）。
+ * 不给台账路径就把所有挂着的台账都冲一遍——含只为「冷启动建槽」挂起来的那一拍。
+ */
+export async function flushLedgerWrites(ledgerPath?: string): Promise<void> {
+  const targets = ledgerPath === undefined
+    ? [...new Set([...pendingMarks.keys(), ...ledgerTicks.keys()])]
+    : [ledgerPath]
+  for (const target of targets) {
+    disarmLedgerTick(target)
+    await runLedgerMaintenance(target)
+  }
+}
+
+/** 只冲标记、不做维护（`trimLedger` 用：待写行必须先落在重写之前，否则会被重写吃掉）。 */
+async function flushPendingMarks(ledgerPath: string): Promise<void> {
+  disarmLedgerTick(ledgerPath)
+  await withLedgerLock(ledgerPath, () => flushMarksLocked(ledgerPath))
+}
+
+/** 追加一条派送记录。文件不存在就建目录再建文件；写后就地更新槽（槽不在场不为了建槽去读文件）。 */
+export async function appendDispatch(ledgerPath: string, record: DispatchRecord): Promise<void> {
+  await withLedgerLock(ledgerPath, async () => {
+    await mkdir(dirname(ledgerPath), { recursive: true })
+    const line = `${JSON.stringify(record)}\n`
+    const value = peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)
+    const key = peekSlotKey(LEDGER_SLOT, ledgerPath)
+    await appendFile(ledgerPath, line, 'utf8')
+    if (value !== undefined && key !== undefined) {
+      putRecordInSlot(value, record)
+      // 按字节增量校验：外部写者插在我们写与 stat 之间，键就对不上，槽作废、下一次读重新解析。
+      await installSlot(LEDGER_SLOT, ledgerPath, value, key.size + Buffer.byteLength(line))
+    }
+  })
+  // 冷启动的第一次追加、以及已越顶时，挂一拍异步维护：append 主链路不 await 全量读。
+  // 只 append 不 markRead 的进程（连续派单）就是靠这一拍建槽并按 index.size 修剪，不会无界增长。
+  if (!ledgerBootstrapped.has(ledgerPath)) armLedgerTick(ledgerPath)
+  else if ((peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)?.index.size ?? 0) > LEDGER_MAX_SESSIONS) armLedgerTick(ledgerPath)
+}
+
+/**
+ * 读台账，按会话去重（同一 ID 只留最后一条），返回按派送时间升序的列表（最旧在前）。
+ * 坏行跳过：台账是日志，坏一行不该让整条线读不出来。
+ *
+ * 命中缓存时返回 `records` 的浅拷贝：100 个指针的 slice 相比全量解析可忽略，
+ * 换来「调用方 push/sort 不会污染缓存」。
+ *
+ * **文件不存在**与**文件读不出来**是两件事，必须分开（Truth-Guard 闸门二退回 2，2026-10-26）：
+ * 前者意味着「一单都还没派送过」，返回空是对的；后者（权限、被占用、路径其实是个目录、盘掉线）
+ * 若也当成空，调用方就会说出一句与事实相反的话——「还没派送过」，用户会以为活根本没派出去。
+ * 所以非 ENOENT 一律如实抛出，由上层把原因带给用户。
+ */
+export async function readLedger(ledgerPath: string): Promise<DispatchRecord[]> {
+  try {
+    const value = await readThrough<LedgerSlotValue>(LEDGER_SLOT, ledgerPath, parseLedger)
+    return value === undefined ? [] : value.records.slice()
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === 'ENOENT') return []
+    throw new SessionCreateError('ledger-unreadable', `the dispatch ledger ${ledgerPath} exists but could not be read (${reasonOf(error)}).`)
+  }
 }
 
 /** 台账修剪上限：去重后的会话数（2026-12-02 用户口径「超过 100 条默认直接修剪」）。 */
@@ -1545,6 +1726,8 @@ export async function trimLedger(
   ledgerPath: string,
   options: { maxSessions?: number; minDeadlineSamples?: number } = {},
 ): Promise<{ outcome: 'trimmed' | 'skipped'; sessions: number }> {
+  // 待写的标记行必须先落盘：否则重写之后它们会被追加回来，把已剪掉的会话又写回台账。
+  await flushPendingMarks(ledgerPath)
   return withLedgerLock(ledgerPath, () => trimLedgerLocked(ledgerPath, options))
 }
 
@@ -1596,6 +1779,9 @@ async function trimLedgerLocked(
   const tmp = ledgerPath + '.' + process.pid + '.tmp'
   await writeFile(tmp, text, 'utf8')
   await rename(tmp, ledgerPath)
+  // rename 换 ino：重写后重新 stat 装槽，下一次读直接命中这份 keptRecords。
+  const keptValue: LedgerSlotValue = { records: keptRecords, index: new Map(keptRecords.map(record => [record.sessionId, record])) }
+  await installSlot(LEDGER_SLOT, ledgerPath, keptValue, Buffer.byteLength(text))
   // 修剪丢掉的欠回执行在台账里再没有这一单：运行期 deliver 恒 pending，只会空转到认输，补一条 record-gone 终态账。
   // 台账重写已先行完成，补账失败只出一行声；幂等键（receiptId=sessionId@dispatchedAt）保证后续修剪可补。
   const owes = records.filter(record =>
@@ -1637,10 +1823,25 @@ async function trimLedgerLocked(
  * 以后出现的那条为准，所以追加天然被解析成最新状态；也不再产生临时文件与改名失败留下的孤儿。
  */
 export async function markRead(ledgerPath: string, sessionId: string, seq: number, at: number = Date.now()): Promise<boolean> {
-  const record = (await readLedger(ledgerPath)).find(item => item.sessionId === sessionId)
-  if (record === undefined) return false
-  await appendDispatch(ledgerPath, { ...record, lastReadSeq: seq, lastReadAt: at })
+  // 一次 stat（命中缓存）找到记录；没有记录就是没有，不读第二遍。
+  await readLedger(ledgerPath)
+  const slot = peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)
+  const record = slot?.index.get(sessionId)
+  if (slot === undefined || record === undefined) return false
+  queueMark(ledgerPath, slot, { ...record, lastReadSeq: seq, lastReadAt: at })
   return true
+}
+
+/** 记一条待落盘的标记：就地替换槽里的记录，再进合并队列（同会话后写覆盖前写）。 */
+function queueMark(ledgerPath: string, slot: LedgerSlotValue, record: DispatchRecord): void {
+  putRecordInSlot(slot, record)
+  let queue = pendingMarks.get(ledgerPath)
+  if (queue === undefined) {
+    queue = new Map()
+    pendingMarks.set(ledgerPath, queue)
+  }
+  queue.set(record.sessionId, record)
+  armLedgerTick(ledgerPath)
 }
 
 /**
@@ -1648,9 +1849,11 @@ export async function markRead(ledgerPath: string, sessionId: string, seq: numbe
  * 同一实例内的重复投递由内存集合挡住，这一项管的是**跨实例/重启后**的幂等，也是事后可审计的凭据。
  */
 export async function markNotified(ledgerPath: string, sessionId: string, at: number = Date.now()): Promise<boolean> {
-  const record = (await readLedger(ledgerPath)).find(item => item.sessionId === sessionId)
-  if (record === undefined) return false
-  await appendDispatch(ledgerPath, { ...record, notifiedAt: at })
+  await readLedger(ledgerPath)
+  const slot = peekSlot<LedgerSlotValue>(LEDGER_SLOT, ledgerPath)
+  const record = slot?.index.get(sessionId)
+  if (slot === undefined || record === undefined) return false
+  queueMark(ledgerPath, slot, { ...record, notifiedAt: at })
   return true
 }
 
@@ -2474,17 +2677,22 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
    * 进度扫描用它自己的节拍（`nextScanAt`）。
    * 三类债全空才摘掉定时器（摘除条件见下）；一类都没有时一次都不 arm。
    */
-  async function armFromOutbox(): Promise<void> {
+  async function armFromOutbox(readEntries?: ReceiptEntry[]): Promise<void> {
     // 唤醒点就是节拍检查点：静默窗口到点、结局投递这两条路不经过 reconcileOnce，
     // 少了这一步它们会带着历史值 nextScanAt 去 arm，算出 1ms 的空转定时器。
     // progressTick 幂等（先把 nextScanAt 推到下一拍再扫），同一次 pass 里重复调只是一次比较。
+    // **这是本文件里唯一一处 progressTick 调用**：reconcileOnce 两个分支末尾都会走到这里。
     await progressTick()
     let entries: ReceiptEntry[]
-    try {
-      entries = await readOutbox(outboxPath)
-    } catch (error) {
-      log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`)
-      return
+    if (readEntries !== undefined) {
+      entries = readEntries
+    } else {
+      try {
+        entries = await readOutbox(outboxPath)
+      } catch (error) {
+        log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`)
+        return
+      }
     }
     const owed = pendingOf(entries)
     const deadlines = pendingDeadlines(entries)
@@ -2576,12 +2784,13 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       const seq = Number.isFinite(rawSeq) ? rawSeq : undefined
       probes[row.sessionId] = { ok: true, ...(status === undefined ? {} : { status }), ...(seq === undefined ? {} : { seq }) }
     }
-    // 派单方目标：每个批键只解析一次（它要读一次 Bot 状态，别按行重复读）。
+    // 派单方目标：每个批键只解析一次；Bot 状态整场扫描只读一次（不同派单方再多也不重复读）。
     const dispatchers: Record<string, string> = {}
+    const botState = await loadBotState(botStateOpts)
     for (const row of rows) {
       const key = batchKeyOf(row)
       if (key === '' || dispatchers[key] !== undefined) continue
-      const target = await resolveDispatcherTarget(row, botStateOpts)
+      const target = await resolveDispatcherTarget(row, { ...botStateOpts, botState })
       dispatchers[key] = target.sessionId
     }
     const plan = planScan({ now: now(), config: progressConfig, state, rows, receipts, probes, dispatchers })
@@ -3265,9 +3474,11 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
    */
   async function reconcileOnce(): Promise<ReconcileReport> {
     const report: ReconcileReport = { pending: 0, delivered: 0, closed: 0, abandoned: 0 }
+    let entries: ReceiptEntry[]
     let owed: ReceiptEntry[]
     try {
-      owed = pendingOf(await readOutbox(outboxPath))
+      entries = await readOutbox(outboxPath)
+      owed = pendingOf(entries)
     } catch (error) {
       log(`the receipt outbox could not be read, so no deferred receipt was retried (${reasonOf(error)}).`)
       return report
@@ -3275,8 +3486,8 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     if (owed.length === 0) {
       attemptLedger.clear()
       // 回执账空不等于账上没债：进度扫描有自己的节拍，台账上还有未收口的派单就得醒（见 armFromOutbox）。
-      await progressTick()
-      await armFromOutbox()
+      // 已读回的 entries 直接传下去：同一次 pass 不再读第二遍回执账。
+      await armFromOutbox(entries)
       return report
     }
     // 盘上已经不欠的（已投出、已关闭）不留账，防跨单累积。
@@ -3353,7 +3564,6 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
         report.pending += 1
       }
     }
-    await progressTick()
     await armFromOutbox()
     return report
   }

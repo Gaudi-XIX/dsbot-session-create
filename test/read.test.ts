@@ -18,6 +18,7 @@ import {
   deadlineSamples,
   suggestDeadlineSeconds,
   trimLedger,
+  flushLedgerWrites,
   defaultLedgerPath,
   listDispatchedIn,
   markRead,
@@ -239,6 +240,8 @@ describe('台账', () => {
       const before = (await readFile(ledger, 'utf8')).trim().split('\n')
       expect(await markRead(ledger, 's1', 41, 1234)).toBe(true)
       expect(await markRead(ledger, 'nope', 1)).toBe(false)
+      // 标记改成 600 ms 合并落盘（2026-12-22 热路径缓存卡）：读原文之前先冲一次队列，断言语义不变。
+      await flushLedgerWrites(ledger)
       const after = (await readFile(ledger, 'utf8')).trim().split('\n')
       // 原有两行一字不动，只在末尾多一行 —— 并发写的另一方不会被整份覆写抹掉。
       expect(after.slice(0, before.length)).toEqual(before)
@@ -698,6 +701,9 @@ describe('trimLedger：台账修剪（2026-12-02 数据膨胀口径）', () => {
           } satisfies DispatchRecord),
         ),
       )
+      // 修剪从「每次追加」挪到合并写节拍（2026-12-22 热路径缓存卡）：并发追加完先冲一拍，
+      // 再断「修剪没吃掉同时追加的行」——语义不变，时机变成异步。
+      await flushLedgerWrites(ledger)
       const text = await readFile(ledger, 'utf8')
       const sessionIds = new Set(text.trim().split('\n').map(line => (JSON.parse(line) as DispatchRecord).sessionId))
       expect(sessionIds.size).toBe(LEDGER_MAX_SESSIONS)

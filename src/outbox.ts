@@ -11,8 +11,9 @@
 //      正是这个模块要治的病。只有「文件不存在」才算没有账（仓里第一次跑就是这样）。
 //   ③ **写账是原子的**：先写 `<path>.<pid>.tmp` 再 rename（照 `src/autoresume.ts:93 writeAtomicDefault`）。
 //      同一路径的读改写走模块内的串行队列，两个调用不会互相盖掉对方刚写的那一条。
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { installSlot, readThrough } from './file-cache'
 
 /** 账文件名。它跟派送台账同目录（`src/core.ts` 的 defaultLedgerPath 那一边算目录）。 */
 export const RECEIPT_OUTBOX_FILE = 'receipt-outbox.json'
@@ -116,28 +117,35 @@ function isReceiptEntry(value: unknown): value is ReceiptEntry {
   )
 }
 
-/** 读账。文件不存在 ⇒ 空账；坏 JSON / 不是数组 ⇒ 抛（见文件头 ②）。 */
-export async function readOutbox(path: string): Promise<ReceiptEntry[]> {
-  let text: string
-  try {
-    text = await readFile(path, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return []
-    throw error
-  }
+export const OUTBOX_SLOT = 'outbox'
+
+/** 账的解析：坏 JSON / 非数组照旧抛；单条坏行丢掉、其余照用。 */
+function parseOutbox(path: string, text: string): ReceiptEntry[] {
   if (text.trim() === '') return []
   const parsed: unknown = JSON.parse(text)
   if (!Array.isArray(parsed)) throw new Error(`${path} is not a receipt outbox (expected a JSON array of entries)`)
-  // 单条坏行丢掉、其余照用：坏一条不该把整份账连坐，但整份坏必须抛（上面两条）。
   return parsed.filter(isReceiptEntry)
 }
 
-/** 原子写：tmp + rename，半截文件不会出现在账位上。 */
+/**
+ * 读账。文件不存在 ⇒ 空账；坏 JSON / 不是数组 ⇒ 抛（见文件头 ②）。
+ * 走 stat 键缓存：文件没变就直返上次解析结果（57 KB / 1,700 行的整份 parse 归零）；
+ * 命中返回浅拷贝，调用方的 sort/filter 改不到缓存。
+ */
+export async function readOutbox(path: string): Promise<ReceiptEntry[]> {
+  const cached = await readThrough<ReceiptEntry[]>(OUTBOX_SLOT, path, text => parseOutbox(path, text))
+  return cached === undefined ? [] : cached.slice()
+}
+
+/** 原子写：tmp + rename，半截文件不会出现在账位上；写完按字节数校验后装槽。 */
 export async function writeOutbox(path: string, entries: ReceiptEntry[]): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
+  const text = `${JSON.stringify(entries, null, 2)}\n`
   const tmp = `${path}.${process.pid}.tmp`
-  await writeFile(tmp, `${JSON.stringify(entries, null, 2)}\n`, 'utf8')
+  await writeFile(tmp, text, 'utf8')
   await rename(tmp, path)
+  // rename 换 ino：重新 stat 装槽；外部写者插在中间时字节数对不上，装槽失败即作废。
+  await installSlot(OUTBOX_SLOT, path, entries.slice(), Buffer.byteLength(text))
 }
 
 const writing = new Map<string, Promise<unknown>>()

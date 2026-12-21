@@ -167,6 +167,10 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 读回回执与「已读/已通知」标记**也是追加**：不重写整份台账，只在末尾再追加一条带新字段的同行记录，读取时按 `sessionId` 后写的覆盖先写的（`readLedger`）。并发的两条派活线因此不会互相覆盖，也不会留下 `.tmp-` 孤儿文件。
 
+**标记批量落盘**：`markRead` / `markNotified` 只改内存里的账槽，攒 **600 ms** 一拍、一次 `appendFile` 写完整队（同一会话多次标记合并成一行，后写覆盖前写）。窗口可用 `DSH_SESSION_CREATE_MARK_FLUSH_MS` 覆盖，夹在 100–5000 ms；`flushLedgerWrites()` 供收口与测试显式冲一次。代价是硬杀进程最多丢一个窗口内的标记——进程内的重复投递另有 `notified` 集合挡着，跨实例靠 `notifiedAt` / `lastReadSeq`，窗口化的后果只是「重启后可能补投一条已经投过的回执」，不改变任何一条投递判定的方向。台账修剪也从「每次追加都跑」挪到这一拍上按需跑（`index.size > 100` 才剪），100 会话上限、回执账引用保护、deadline 样本下限与记废补账的语义一字未动；只 append 不标记的进程靠冷启动第一次追加挂起来的那一拍建槽并修剪，不会无界增长。
+
+**读缓存与失效边界**：台账、回执账、`bot/state.json` 共用一层 stat 键缓存（`src/file-cache.ts`），键是 `dev:ino:size:mtimeNs:ctimeNs` 五值全等（bigint stat 的纳秒字段）——文件没变就直返上次解析结果（0 次 `readFile`、0 次 `JSON.parse`），追加/原地截断改 `size` + `mtimeNs`、`tmp`+`rename` 整份重写换 `ino`，同尺寸同 tick 原地改写由纳秒 `ctimeNs` 兜住，三类外部写者都能检出。**Windows 边界**：同尺寸原地改写且系统不推进时间戳的极端情形，纯 stat 键无法区分（正常写路径是 `tmp`+`rename` 换 `ino`；测试用尺寸变化覆盖可检出面）。**退化面**：若账落在 `ino` 恒 0 或时间戳只有秒级分辨率的文件系统（FAT / 部分网络盘）上，这个谓词会退化成 `size` 单格——同字节数的整份重写可能漏看。本机唯一载体是 NTFS（实测各格都是真值格），不为退化盘加兜底分支。
+
 落点为什么在 `bot/` 下：这份账是 **Bot ↔ 人的交接记录**，属于 DS Bot 自己的数据，所以跟在 DS Bot 的 home（`<DSH_HOME>/bot`）里。若 ds-bot 的 home 被它自己的 profile 配置改到别处，用 `DSH_SESSION_CREATE_LEDGER` 对齐。
 
 ### `session_message`

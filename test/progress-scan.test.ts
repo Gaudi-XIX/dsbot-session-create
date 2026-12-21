@@ -10,6 +10,8 @@ import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
 setDefaultTimeout(TEST_TIMEOUT_MS)
 
 import { appendDispatch, createDispatchNotifier, type DispatchRecord, type HostCtx } from '../src/core'
+import { cacheStats, clearCacheSlots, resetCacheStats } from '../src/file-cache'
+import { writeFile } from 'node:fs/promises'
 import { enqueueEntry, readOutbox, receiptIdOf, writeOutbox } from '../src/outbox'
 import { readProgressState } from '../src/progress-inquiry'
 
@@ -94,6 +96,7 @@ function harness(name: string, scenario: Scenario = {}) {
     notifier,
     ledgerPath,
     outboxPath,
+    botStatePath,
     progressStatePath,
     progressConfigPath,
     timers,
@@ -329,5 +332,49 @@ describe('no-send：没有候选就一条不发、不留状态账', () => {
     expect(readProgressState(h.progressStatePath).sessions['sess-1'].settledAt).toBe(2_000_000)
     const entries = await readOutbox(h.outboxPath)
     expect(entries).toHaveLength(1)
+  })
+})
+
+describe('pass 内读路径收口：一份账只读一次', () => {
+  test('一次扫描里有 3 个不同派单方，bot-state 槽的真实读只有 1 次（AC6.1）', async () => {
+    const h = harness('pass-bot-state')
+    await writeFile(
+      h.botStatePath,
+      JSON.stringify({
+        bots: {
+          'bot-1': { id: 'bot-1', name: '一号', sessionId: 'chief-1', segments: [] },
+          'bot-2': { id: 'bot-2', name: '二号', sessionId: 'chief-2', segments: [] },
+          'bot-3': { id: 'bot-3', name: '三号', sessionId: 'chief-3', segments: [] },
+        },
+      }, null, 2) + '\n',
+      'utf8',
+    )
+    for (const [index, chief] of ['chief-1', 'chief-2', 'chief-3'].entries()) {
+      await seed(h.ledgerPath, { sessionId: `sess-${index + 1}`, dispatchedAt: 2_000_000 + index, dispatcherSessionId: chief })
+    }
+    clearCacheSlots()
+    resetCacheStats()
+    await h.notifier.reconcile()
+    // 3 个派单方各解析一次，但真正的 bot/state.json 读只有一次：
+    // 扫描前读一次、传进 resolveDispatcherTarget，后面两批直接复用那份状态（连缓存都不碰）。
+    expect(cacheStats().slots['bot-state']?.reads ?? 0).toBe(1)
+  })
+
+  test('无 pending 时一次 reconcile：回执账真实读 ≤1、台账真实读 ≤1（AC6.2）', async () => {
+    const h = harness('pass-single-read')
+    await seed(h.ledgerPath)
+    // 预热一次，把两份账的槽建起来（冷启动第一次读本来就必须读一次）。
+    await h.notifier.reconcile()
+    clearCacheSlots()
+    resetCacheStats()
+    await h.notifier.reconcile()
+    // 冷启动（槽被清掉）这一次：回执账一次、台账一次，没有第二次。
+    expect(cacheStats().slots.outbox?.reads ?? 0).toBeLessThanOrEqual(1)
+    expect(cacheStats().slots.ledger?.reads ?? 0).toBeLessThanOrEqual(1)
+    resetCacheStats()
+    // 同一棵树再跑一次：文件没变，只剩 stat，真实读 0。
+    await h.notifier.reconcile()
+    expect(cacheStats().slots.outbox?.reads ?? 0).toBe(0)
+    expect(cacheStats().slots.ledger?.reads ?? 0).toBe(0)
   })
 })

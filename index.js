@@ -9,12 +9,120 @@ import { dirname as dirname5, join as join4 } from "node:path";
 
 // src/core.ts
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir as mkdir2, readFile as readFile2, rename as rename2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { appendFile, mkdir as mkdir2, readFile as readFile2, rename as rename2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+
+// src/file-cache.ts
+import { readFile, stat } from "node:fs/promises";
+var FILE_CACHE_MAX_SLOTS = 64;
+var slots = new Map;
+var counters = new Map;
+var totals = { reads: 0, hits: 0, misses: 0, parses: 0 };
+function slotKey(slot, path) {
+  return `${slot}\x00${path}`;
+}
+function counterOf(slot) {
+  let entry = counters.get(slot);
+  if (entry === undefined) {
+    entry = { reads: 0, hits: 0, misses: 0, parses: 0 };
+    counters.set(slot, entry);
+  }
+  return entry;
+}
+function bump(slot, field) {
+  counterOf(slot)[field] += 1;
+  totals[field] += 1;
+}
+function keyOf(stats) {
+  return {
+    dev: stats.dev,
+    ino: stats.ino,
+    size: Number(stats.size),
+    mtimeNs: stats.mtimeNs,
+    ctimeNs: stats.ctimeNs
+  };
+}
+function sameKey(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+function put(slot, path, key, value) {
+  const physical = slotKey(slot, path);
+  slots.delete(physical);
+  slots.set(physical, { path, key, value });
+  if (slots.size <= FILE_CACHE_MAX_SLOTS)
+    return;
+  const drop = Math.ceil(FILE_CACHE_MAX_SLOTS / 2);
+  let removed = 0;
+  for (const oldest of slots.keys()) {
+    slots.delete(oldest);
+    removed += 1;
+    if (removed >= drop)
+      break;
+  }
+}
+function peekSlot(slot, path) {
+  return slots.get(slotKey(slot, path))?.value;
+}
+function peekSlotKey(slot, path) {
+  return slots.get(slotKey(slot, path))?.key;
+}
+async function readThrough(slot, path, parse) {
+  let stats;
+  try {
+    stats = await stat(path, { bigint: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      invalidateSlot(slot, path);
+      bump(slot, "misses");
+      return;
+    }
+    throw error;
+  }
+  const key = keyOf(stats);
+  const existing = slots.get(slotKey(slot, path));
+  if (existing !== undefined && sameKey(existing.key, key)) {
+    bump(slot, "hits");
+    return existing.value;
+  }
+  bump(slot, "misses");
+  const text = await readFile(path, "utf8");
+  bump(slot, "reads");
+  const value = parse(text);
+  bump(slot, "parses");
+  if (value !== undefined)
+    put(slot, path, key, value);
+  return value;
+}
+async function installSlot(slot, path, value, expectedBytes) {
+  let stats;
+  try {
+    stats = await stat(path, { bigint: true });
+  } catch {
+    invalidateSlot(slot, path);
+    return;
+  }
+  if (Number(stats.size) !== expectedBytes) {
+    invalidateSlot(slot, path);
+    return;
+  }
+  put(slot, path, keyOf(stats), value);
+}
+function invalidateSlot(slot, path) {
+  if (path !== undefined) {
+    slots.delete(slotKey(slot, path));
+    return;
+  }
+  for (const physical of [...slots.keys()]) {
+    if (physical.startsWith(`${slot}\x00`))
+      slots.delete(physical);
+  }
+}
+
+// src/core.ts
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname4, join as join3 } from "node:path";
 
 // src/outbox.ts
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 var RECEIPT_OUTBOX_FILE = "receipt-outbox.json";
 var RECEIPT_OUTBOX_ENV = "DSH_SESSION_CREATE_OUTBOX";
@@ -48,15 +156,8 @@ function isReceiptEntry(value) {
   const status = entry.status;
   return typeof entry.receiptId === "string" && typeof entry.sessionId === "string" && typeof entry.headSeq === "number" && typeof entry.endTime === "number" && (status === "pending" || status === "delivered" || status === "abandoned");
 }
-async function readOutbox(path) {
-  let text;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT")
-      return [];
-    throw error;
-  }
+var OUTBOX_SLOT = "outbox";
+function parseOutbox(path, text) {
   if (text.trim() === "")
     return [];
   const parsed = JSON.parse(text);
@@ -64,12 +165,18 @@ async function readOutbox(path) {
     throw new Error(`${path} is not a receipt outbox (expected a JSON array of entries)`);
   return parsed.filter(isReceiptEntry);
 }
+async function readOutbox(path) {
+  const cached = await readThrough(OUTBOX_SLOT, path, (text) => parseOutbox(path, text));
+  return cached === undefined ? [] : cached.slice();
+}
 async function writeOutbox(path, entries) {
   await mkdir(dirname(path), { recursive: true });
+  const text = `${JSON.stringify(entries, null, 2)}
+`;
   const tmp = `${path}.${process.pid}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(entries, null, 2)}
-`, "utf8");
+  await writeFile(tmp, text, "utf8");
   await rename(tmp, path);
+  await installSlot(OUTBOX_SLOT, path, entries.slice(), Buffer.byteLength(text));
 }
 var writing = new Map;
 async function mutateOutbox(path, mutate, now = Date.now()) {
@@ -1271,7 +1378,7 @@ async function guardAgyPreset(controller, options, dispatcherSessionId) {
 }
 async function isFolder(path) {
   try {
-    return (await stat(path)).isDirectory();
+    return (await stat2(path)).isDirectory();
   } catch {
     return false;
   }
@@ -1793,17 +1900,26 @@ async function resolveReturnTo(target, opts = {}) {
   }
   throw new SessionCreateError("unknown-return-target", `unknown return_to Bot or Session "${trimmed}"; could not resolve to a Bot in state.json or a valid session id.`);
 }
+var BOT_STATE_SLOT = "bot-state";
 async function readBotState(path) {
   try {
-    const raw = await readFile2(path, "utf8");
-    const parsed = JSON.parse(raw);
-    const bots = parsed?.bots;
-    if (typeof bots !== "object" || bots === null || Array.isArray(bots))
-      return;
-    return { bots };
+    return await readThrough(BOT_STATE_SLOT, path, (raw) => {
+      try {
+        const parsed = JSON.parse(raw);
+        const bots = parsed?.bots;
+        if (typeof bots !== "object" || bots === null || Array.isArray(bots))
+          return;
+        return { bots };
+      } catch {
+        return;
+      }
+    });
   } catch {
     return;
   }
+}
+async function loadBotState(opts) {
+  return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
 }
 function botLabelOf(botId, botName) {
   if (botName !== undefined && botName !== "")
@@ -1822,7 +1938,7 @@ async function resolveBotOfSession(sessionId, opts = {}) {
   const wanted = (sessionId ?? "").trim();
   if (wanted === "")
     return;
-  const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
+  const state = opts.botState ?? await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
   if (state === undefined)
     return;
   const bots = Object.entries(state.bots).filter(([, bot2]) => typeof bot2 === "object" && bot2 !== null);
@@ -1850,7 +1966,7 @@ async function resolveDispatcherTarget(record, opts = {}) {
   const ledgerId = typeof record?.dispatcherSessionId === "string" ? record.dispatcherSessionId : "";
   const recordedBotId = typeof record?.dispatcherBotId === "string" ? record.dispatcherBotId : "";
   if (recordedBotId !== "") {
-    const state = await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
+    const state = opts.botState ?? await readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
     const bot = state?.bots[recordedBotId];
     const current = currentSessionOf(bot);
     if (bot !== undefined && typeof bot === "object" && current !== "") {
@@ -1899,25 +2015,8 @@ async function withLedgerLock(ledgerPath, task) {
   }));
   return next;
 }
-async function appendDispatch(ledgerPath, record) {
-  await withLedgerLock(ledgerPath, async () => {
-    await mkdir2(dirname4(ledgerPath), { recursive: true });
-    await appendFile(ledgerPath, `${JSON.stringify(record)}
-`, "utf8");
-    try {
-      await trimLedgerLocked(ledgerPath);
-    } catch {}
-  });
-}
-async function readLedger(ledgerPath) {
-  let text;
-  try {
-    text = await readFile2(ledgerPath, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT")
-      return [];
-    throw new SessionCreateError("ledger-unreadable", `the dispatch ledger ${ledgerPath} exists but could not be read (${reasonOf(error)}).`);
-  }
+var LEDGER_SLOT = "ledger";
+function parseLedger(text) {
   const bySession = new Map;
   for (const line of text.split(`
 `)) {
@@ -1932,7 +2031,123 @@ async function readLedger(ledgerPath) {
   }
   const records = [...bySession.values()];
   records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0));
-  return records;
+  return { records, index: new Map(records.map((record) => [record.sessionId, record])) };
+}
+function putRecordInSlot(slot, record) {
+  const existing = slot.index.get(record.sessionId);
+  if (existing === undefined) {
+    slot.records.push(record);
+  } else {
+    const position = slot.records.indexOf(existing);
+    if (position >= 0)
+      slot.records[position] = record;
+  }
+  slot.records.sort((a, b) => (Number(a.dispatchedAt) || 0) - (Number(b.dispatchedAt) || 0));
+  slot.index.set(record.sessionId, record);
+}
+var pendingMarks = new Map;
+var ledgerTicks = new Map;
+var ledgerBootstrapped = new Set;
+var MARK_FLUSH_ENV = "DSH_SESSION_CREATE_MARK_FLUSH_MS";
+var DEFAULT_MARK_FLUSH_MS = 600;
+var MARK_FLUSH_MIN_MS = 100;
+var MARK_FLUSH_MAX_MS = 5000;
+function markFlushMs(env = process.env) {
+  const raw = (env[MARK_FLUSH_ENV] ?? "").trim();
+  if (raw === "")
+    return DEFAULT_MARK_FLUSH_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed))
+    return DEFAULT_MARK_FLUSH_MS;
+  return Math.min(MARK_FLUSH_MAX_MS, Math.max(MARK_FLUSH_MIN_MS, Math.trunc(parsed)));
+}
+function unrefTimer(handle) {
+  handle.unref?.();
+}
+function armLedgerTick(ledgerPath) {
+  if (ledgerTicks.has(ledgerPath))
+    return;
+  const handle = setTimeout(() => {
+    ledgerTicks.delete(ledgerPath);
+    runLedgerMaintenance(ledgerPath).catch((error) => {
+      console.warn(`[dsbot-session-create] the ledger maintenance tick for ${ledgerPath} failed (${reasonOf(error)}).`);
+    });
+  }, markFlushMs());
+  unrefTimer(handle);
+  ledgerTicks.set(ledgerPath, handle);
+}
+async function flushMarksLocked(ledgerPath) {
+  const queue = pendingMarks.get(ledgerPath);
+  if (queue === undefined || queue.size === 0)
+    return;
+  const value = peekSlot(LEDGER_SLOT, ledgerPath);
+  const key = peekSlotKey(LEDGER_SLOT, ledgerPath);
+  const batch = [...queue.entries()];
+  const records = batch.map(([, record]) => value?.index.get(record.sessionId) ?? record);
+  const text = records.map((record) => `${JSON.stringify(record)}
+`).join("");
+  try {
+    await appendFile(ledgerPath, text, "utf8");
+  } catch (error) {
+    console.warn(`[dsbot-session-create] ${queue.size} ledger mark(s) could not be written to ${ledgerPath} (${reasonOf(error)}); they stay queued for the next flush.`);
+    armLedgerTick(ledgerPath);
+    return;
+  }
+  for (const [sessionId, record] of batch) {
+    if (queue.get(sessionId) === record)
+      queue.delete(sessionId);
+  }
+  if (queue.size === 0)
+    pendingMarks.delete(ledgerPath);
+  if (value !== undefined && key !== undefined) {
+    await installSlot(LEDGER_SLOT, ledgerPath, value, key.size + Buffer.byteLength(text));
+  } else {
+    await readLedger(ledgerPath);
+  }
+}
+async function trimLedgerOnTick(ledgerPath) {
+  try {
+    await withLedgerLock(ledgerPath, () => trimLedgerLocked(ledgerPath));
+  } catch (error) {
+    console.warn(`[dsbot-session-create] the dispatch ledger ${ledgerPath} could not be trimmed (${reasonOf(error)}).`);
+  }
+}
+async function runLedgerMaintenance(ledgerPath) {
+  await withLedgerLock(ledgerPath, () => flushMarksLocked(ledgerPath));
+  ledgerBootstrapped.add(ledgerPath);
+  await readLedger(ledgerPath);
+  const value = peekSlot(LEDGER_SLOT, ledgerPath);
+  if (value === undefined || value.index.size <= LEDGER_MAX_SESSIONS)
+    return;
+  await trimLedgerOnTick(ledgerPath);
+}
+async function appendDispatch(ledgerPath, record) {
+  await withLedgerLock(ledgerPath, async () => {
+    await mkdir2(dirname4(ledgerPath), { recursive: true });
+    const line = `${JSON.stringify(record)}
+`;
+    const value = peekSlot(LEDGER_SLOT, ledgerPath);
+    const key = peekSlotKey(LEDGER_SLOT, ledgerPath);
+    await appendFile(ledgerPath, line, "utf8");
+    if (value !== undefined && key !== undefined) {
+      putRecordInSlot(value, record);
+      await installSlot(LEDGER_SLOT, ledgerPath, value, key.size + Buffer.byteLength(line));
+    }
+  });
+  if (!ledgerBootstrapped.has(ledgerPath))
+    armLedgerTick(ledgerPath);
+  else if ((peekSlot(LEDGER_SLOT, ledgerPath)?.index.size ?? 0) > LEDGER_MAX_SESSIONS)
+    armLedgerTick(ledgerPath);
+}
+async function readLedger(ledgerPath) {
+  try {
+    const value = await readThrough(LEDGER_SLOT, ledgerPath, parseLedger);
+    return value === undefined ? [] : value.records.slice();
+  } catch (error) {
+    if (error?.code === "ENOENT")
+      return [];
+    throw new SessionCreateError("ledger-unreadable", `the dispatch ledger ${ledgerPath} exists but could not be read (${reasonOf(error)}).`);
+  }
 }
 var LEDGER_MAX_SESSIONS = 100;
 var LEDGER_MIN_DEADLINE_SAMPLES = 5;
@@ -1981,6 +2196,8 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
   const tmp = ledgerPath + "." + process.pid + ".tmp";
   await writeFile2(tmp, text, "utf8");
   await rename2(tmp, ledgerPath);
+  const keptValue = { records: keptRecords, index: new Map(keptRecords.map((record) => [record.sessionId, record])) };
+  await installSlot(LEDGER_SLOT, ledgerPath, keptValue, Buffer.byteLength(text));
   const owes = records.filter((record) => !keep.has(record.sessionId) && !Number.isFinite(record.notifiedAt) && (record.dispatcherSessionId ?? "") !== "" && record.dispatcherSessionId !== record.sessionId);
   if (owes.length > 0 && (process.env[RECEIPT_OUTBOX_DISABLE_ENV] ?? "").trim() !== "1") {
     const closedAt = Date.now();
@@ -2008,17 +2225,31 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
   return { outcome: "trimmed", sessions: keptRecords.length };
 }
 async function markRead(ledgerPath, sessionId, seq, at = Date.now()) {
-  const record = (await readLedger(ledgerPath)).find((item) => item.sessionId === sessionId);
-  if (record === undefined)
+  await readLedger(ledgerPath);
+  const slot = peekSlot(LEDGER_SLOT, ledgerPath);
+  const record = slot?.index.get(sessionId);
+  if (slot === undefined || record === undefined)
     return false;
-  await appendDispatch(ledgerPath, { ...record, lastReadSeq: seq, lastReadAt: at });
+  queueMark(ledgerPath, slot, { ...record, lastReadSeq: seq, lastReadAt: at });
   return true;
 }
+function queueMark(ledgerPath, slot, record) {
+  putRecordInSlot(slot, record);
+  let queue = pendingMarks.get(ledgerPath);
+  if (queue === undefined) {
+    queue = new Map;
+    pendingMarks.set(ledgerPath, queue);
+  }
+  queue.set(record.sessionId, record);
+  armLedgerTick(ledgerPath);
+}
 async function markNotified(ledgerPath, sessionId, at = Date.now()) {
-  const record = (await readLedger(ledgerPath)).find((item) => item.sessionId === sessionId);
-  if (record === undefined)
+  await readLedger(ledgerPath);
+  const slot = peekSlot(LEDGER_SLOT, ledgerPath);
+  const record = slot?.index.get(sessionId);
+  if (slot === undefined || record === undefined)
     return false;
-  await appendDispatch(ledgerPath, { ...record, notifiedAt: at });
+  queueMark(ledgerPath, slot, { ...record, notifiedAt: at });
   return true;
 }
 function blockText(content) {
@@ -2473,14 +2704,18 @@ function createDispatchNotifier(deps = {}) {
       await reconcile();
     }, Math.max(1, delay));
   }
-  async function armFromOutbox() {
+  async function armFromOutbox(readEntries) {
     await progressTick();
     let entries;
-    try {
-      entries = await readOutbox(outboxPath);
-    } catch (error) {
-      log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`);
-      return;
+    if (readEntries !== undefined) {
+      entries = readEntries;
+    } else {
+      try {
+        entries = await readOutbox(outboxPath);
+      } catch (error) {
+        log(`the receipt outbox could not be read, so no retry was scheduled (${reasonOf(error)}).`);
+        return;
+      }
     }
     const owed = pendingOf(entries);
     const deadlines = pendingDeadlines(entries);
@@ -2560,11 +2795,12 @@ function createDispatchNotifier(deps = {}) {
       probes[row.sessionId] = { ok: true, ...status === undefined ? {} : { status }, ...seq === undefined ? {} : { seq } };
     }
     const dispatchers = {};
+    const botState = await loadBotState(botStateOpts);
     for (const row of rows) {
       const key = batchKeyOf(row);
       if (key === "" || dispatchers[key] !== undefined)
         continue;
-      const target = await resolveDispatcherTarget(row, botStateOpts);
+      const target = await resolveDispatcherTarget(row, { ...botStateOpts, botState });
       dispatchers[key] = target.sessionId;
     }
     const plan = planScan({ now: now(), config: progressConfig, state, rows, receipts, probes, dispatchers });
@@ -3061,17 +3297,18 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
   }
   async function reconcileOnce() {
     const report = { pending: 0, delivered: 0, closed: 0, abandoned: 0 };
+    let entries;
     let owed;
     try {
-      owed = pendingOf(await readOutbox(outboxPath));
+      entries = await readOutbox(outboxPath);
+      owed = pendingOf(entries);
     } catch (error) {
       log(`the receipt outbox could not be read, so no deferred receipt was retried (${reasonOf(error)}).`);
       return report;
     }
     if (owed.length === 0) {
       attemptLedger.clear();
-      await progressTick();
-      await armFromOutbox();
+      await armFromOutbox(entries);
       return report;
     }
     const owing = new Set(owed.map((entry) => entry.receiptId));
@@ -3089,7 +3326,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
     }
     for (const [sessionId, entry] of newest) {
       try {
-        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.sessionId === sessionId && item.status === "pending" && kindOf(item) === "receipt" && item.receiptId !== entry.receiptId ? { ...item, status: "abandoned", abandonedReason: "superseded", closedAt: now() } : item), now());
+        await mutateOutbox(outboxPath, (entries2) => entries2.map((item) => item.sessionId === sessionId && item.status === "pending" && kindOf(item) === "receipt" && item.receiptId !== entry.receiptId ? { ...item, status: "abandoned", abandonedReason: "superseded", closedAt: now() } : item), now());
       } catch (error) {
         log(`the receipt outbox could not be pruned while retrying the receipt for ${sessionId} (${reasonOf(error)}).`);
       }
@@ -3111,7 +3348,7 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
         const next = attemptsOf(entry) + 1;
         attemptLedger.set(entry.receiptId, next);
         try {
-          await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, next), lastAttemptAt: attemptAt } : item), attemptAt);
+          await mutateOutbox(outboxPath, (entries2) => entries2.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, next), lastAttemptAt: attemptAt } : item), attemptAt);
           attemptLedger.delete(entry.receiptId);
         } catch (error) {
           log(`the receipt outbox could not record retry ${next} for ${sessionId} (${reasonOf(error)}); the attempt count is kept in memory.`);
@@ -3132,7 +3369,6 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
         report.pending += 1;
       }
     }
-    await progressTick();
     await armFromOutbox();
     return report;
   }

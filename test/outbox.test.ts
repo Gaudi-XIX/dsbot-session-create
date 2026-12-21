@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
 
 setDefaultTimeout(TEST_TIMEOUT_MS)
+import { cacheStats, clearCacheSlots, resetCacheStats } from '../src/file-cache'
 import {
   RECEIPT_BACKOFF_MS,
   RECEIPT_MAX_ATTEMPTS,
@@ -240,5 +241,42 @@ describe('回执落盘账：deadline watch', () => {
     const receipt = entries.find(item => item.receiptId !== 'sess-1@deadline')
     expect(receipt?.status).toBe('pending')
     expect(pendingDeadlines(entries)).toHaveLength(0)
+  })
+})
+
+describe('回执账读缓存：写后命中、外部改写可见、坏账不粘槽', () => {
+  test('一次 writeOutbox 后连续 2 次 readOutbox，cacheStats().reads 不增（AC5.1）', async () => {
+    const path = pathFor('cache-hit')
+    clearCacheSlots()
+    await writeOutbox(path, [entryOf()])
+    resetCacheStats()
+    expect(await readOutbox(path)).toHaveLength(1)
+    expect(await readOutbox(path)).toHaveLength(1)
+    expect(cacheStats().slots.outbox?.reads ?? 0).toBe(0)
+    expect(cacheStats().slots.outbox?.hits ?? 0).toBe(2)
+  })
+
+  test('外部整份改写可见：测试直接 writeFile 回执账后，下一次 readOutbox 返回新内容（AC5.2）', async () => {
+    const path = pathFor('cache-external')
+    await writeOutbox(path, [entryOf()])
+    expect((await readOutbox(path))[0].receiptId).toBe('sess-1@10')
+    const replaced = entryOf({ receiptId: receiptIdOf('sess-9', 9999), sessionId: 'sess-9', headSeq: 9999 })
+    await writeFile(path, `${JSON.stringify([replaced], null, 2)}\n`, 'utf8')
+    const back = await readOutbox(path)
+    expect(back).toHaveLength(1)
+    expect(back[0].receiptId).toBe('sess-9@9999')
+  })
+
+  test('坏账仍抛且不粘槽：坏 JSON 抛完、文件修好后下一次读返回数组；非数组同样不粘槽（AC5.3）', async () => {
+    const path = pathFor('cache-broken')
+    await writeFile(path, '[{"receiptId": "sess-1@10",', 'utf8')
+    await expect(readOutbox(path)).rejects.toThrow()
+    await writeFile(path, `${JSON.stringify([entryOf()], null, 2)}\n`, 'utf8')
+    expect(await readOutbox(path)).toHaveLength(1)
+
+    await writeFile(path, '{"receiptId": "sess-1@10"}', 'utf8')
+    await expect(readOutbox(path)).rejects.toThrow()
+    await writeFile(path, `${JSON.stringify([entryOf({ receiptId: 'fixed@1' })], null, 2)}\n`, 'utf8')
+    expect((await readOutbox(path))[0].receiptId).toBe('fixed@1')
   })
 })
