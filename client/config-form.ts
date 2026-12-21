@@ -62,6 +62,7 @@ const LABELS: Record<FieldName, string> = {
   deadlineMinutes: '超时分钟',
   workspace: '工作区',
   folder: '文件夹',
+  workDir: '工作会话落点目录',
   title: '标题',
 }
 

@@ -218,8 +218,8 @@ function collectIds(node: unknown, out: string[]): void {
 }
 
 const launchSnapshot: PanelSnapshot = {
-  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '' },
-  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '' },
+  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '', workDir: '' },
+  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '', workDir: '' },
   fields: [
     { name: 'model', kind: 'text', editable: true, value: '' },
     { name: 'effort', kind: 'text', editable: true, value: '' },
@@ -229,6 +229,7 @@ const launchSnapshot: PanelSnapshot = {
     { name: 'deadlineMinutes', kind: 'number', editable: true, value: '' },
     { name: 'workspace', kind: 'select', editable: true, value: '', options: [{ value: '', label: '未分组' }] },
     { name: 'folder', kind: 'text', editable: true, value: '' },
+    { name: 'workDir', kind: 'text', editable: true, value: '' },
     { name: 'title', kind: 'text', editable: false, value: '', reason: '由每单显式给定' },
   ],
   candidates: {
@@ -240,7 +241,7 @@ const launchSnapshot: PanelSnapshot = {
   },
   sources: {
     model: 'fallback', effort: 'fallback', permission: 'fallback', preset: 'fallback',
-    team_mode: 'host', deadlineMinutes: 'host', workspace: 'fallback', folder: 'host',
+    team_mode: 'host', deadlineMinutes: 'host', workspace: 'fallback', folder: 'host', workDir: 'host',
   },
   failures: [],
 }
@@ -292,7 +293,7 @@ describe('注入式 stub：表单渲染与只发脏字段', () => {
     collectIds(tree, ids)
     const prefix = 'dsbot-session-create-'
     const names = ids.filter((id) => id.startsWith(prefix)).map((id) => id.slice(prefix.length))
-    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder', 'title'])
+    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder', 'workDir', 'title'])
   })
 
   test('renderSeat：summary 返回 null，detail 与缺省返回非 null；组件可执行不抛', () => {

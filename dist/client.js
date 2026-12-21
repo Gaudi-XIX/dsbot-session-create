@@ -49,10 +49,18 @@ __export(exports_client, {
 module.exports = __toCommonJS(exports_client);
 
 // client/config-form.ts
-var React = require("react");
-var { Button, Input } = require("@deepseek-ai/dsh-client-ui-primitives");
-var h = React.createElement;
 var LAUNCH_OPTIONS_ROUTE = "/session-create/launch-options";
+var PROGRESS_CONFIG_ROUTE = "/session-create/progress-config";
+var PROGRESS_FIELD_ORDER = [
+  "scanMinutes",
+  "idleMinutes",
+  "stallMinutes",
+  "inquiryCooldownMinutes",
+  "inquiryMaxPerSession",
+  "summaryCooldownMinutes",
+  "summaryEnabled",
+  "summaryListLimit"
+];
 var LABELS = {
   model: "模型",
   effort: "推理强度",
@@ -62,7 +70,18 @@ var LABELS = {
   deadlineMinutes: "超时分钟",
   workspace: "工作区",
   folder: "文件夹",
+  workDir: "工作会话落点目录",
   title: "标题"
+};
+var PROGRESS_LABELS = {
+  scanMinutes: { label: "扫描节拍", kind: "number", unit: "分钟", hint: "进度问询多久扫一轮" },
+  idleMinutes: { label: "空闲阈值", kind: "number", unit: "分钟", hint: "会话空闲多久算「该探询」" },
+  stallMinutes: { label: "在跑停滞阈值", kind: "number", unit: "分钟", hint: "在跑但事件序号多久没变算「疑似卡住」" },
+  inquiryCooldownMinutes: { label: "探询冷却", kind: "number", unit: "分钟", hint: "同一会话两次自动探询的最小间隔" },
+  inquiryMaxPerSession: { label: "单会话最多探询", kind: "number", unit: "次", hint: "同一会话最多自动探询几次" },
+  summaryCooldownMinutes: { label: "汇总冷却", kind: "number", unit: "分钟", hint: "同一批两条汇总的最小间隔" },
+  summaryEnabled: { label: "启用未收口汇总", kind: "boolean", hint: "跨档位时是否给派单方发未收口汇总" },
+  summaryListLimit: { label: "汇总列表上限", kind: "number", unit: "单", hint: "汇总条最多列几单（1–20）" }
 };
 var FALLBACK_NOTE = "宿主注册表读不到，用内置值兜底";
 var REORDERED_NOTE = "已整份重排，注释可能丢失";
@@ -97,12 +116,12 @@ var S = {
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
 }
-function endpoint() {
+function endpoint(route) {
   const location = globalThis.location;
   const origin = typeof location?.origin === "string" ? location.origin : "";
-  return origin + LAUNCH_OPTIONS_ROUTE;
+  return origin + route;
 }
-async function send(method, body) {
+async function send(route, method, body) {
   const fetchLike = globalThis.fetch;
   if (typeof fetchLike !== "function")
     throw new Error("宿主没有 fetch，无法读取配置");
@@ -111,7 +130,7 @@ async function send(method, body) {
     init.headers = { accept: "application/json", "content-type": "application/json" };
     init.body = JSON.stringify(body);
   }
-  return fetchLike(endpoint(), init);
+  return fetchLike(endpoint(route), init);
 }
 function failureOf(response, body) {
   const text = body?.error;
@@ -138,69 +157,35 @@ function stageValue(draft, field) {
     return staged;
   return field.value;
 }
-function SessionCreateForm() {
-  const [snapshot, setSnapshot] = React.useState(null);
-  const [draft, setDraft] = React.useState({});
-  const [failed, setFailed] = React.useState("");
-  const [saved, setSaved] = React.useState(false);
-  const [reordered, setReordered] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
-  React.useEffect(() => {
-    let live = true;
-    (async () => {
-      try {
-        const response = await send("GET");
-        const body = await response.json();
-        if (!live)
-          return;
-        if (!response.ok) {
-          setFailed(failureOf(response, body));
-          return;
-        }
-        const next = body;
-        setSnapshot(next);
-        setReordered(next?.reordered === true);
-      } catch (error) {
-        if (live)
-          setFailed(messageOf(error));
-      }
-    })();
-    return () => {
-      live = false;
-    };
-  }, []);
+function buildLaunchPatch(draft) {
+  return { ...draft };
+}
+function buildProgressFields() {
+  return PROGRESS_FIELD_ORDER.map((name) => {
+    const meta = PROGRESS_LABELS[name];
+    const field = { name, kind: meta.kind, label: meta.label };
+    if (meta.unit !== undefined)
+      field.unit = meta.unit;
+    if (meta.hint !== undefined)
+      field.hint = meta.hint;
+    return field;
+  });
+}
+function progressValueOf(snapshot, name) {
+  const current = snapshot.current?.[name];
+  if (current !== undefined)
+    return current;
+  return snapshot.defaults[name];
+}
+function buildProgressPatch(draft) {
+  return { ...draft };
+}
+function renderLaunchTree(deps, snapshot, draft, ui) {
+  const { Button, Input } = deps;
+  const h = deps.React.createElement;
   const snapshotValue = snapshot;
-  const stage = (name, value) => {
-    setDraft((previous) => ({ ...previous, [name]: value }));
-    setSaved(false);
-  };
-  const save = async () => {
-    const patch = { ...draft };
-    if (Object.keys(patch).length === 0)
-      return;
-    setSaving(true);
-    setFailed("");
-    setSaved(false);
-    try {
-      const response = await send("POST", patch);
-      const body = await response.json();
-      if (!response.ok) {
-        setFailed(failureOf(response, body));
-        return;
-      }
-      const next = body;
-      setSnapshot(next);
-      setReordered(next?.reordered === true);
-      setDraft({});
-      setSaved(true);
-    } catch (error) {
-      setFailed(messageOf(error));
-    } finally {
-      setSaving(false);
-    }
-  };
   if (snapshotValue === null) {
-    return h("div", { style: S.panel }, h("p", { style: S.note, role: "status" }, "正在读取宿主配置…"), failed === "" ? null : h("p", { style: S.failed, role: "alert" }, failed));
+    return h("div", { style: S.panel }, h("p", { style: S.note, role: "status" }, "正在读取宿主配置…"), ui.failed === "" ? null : h("p", { style: S.failed, role: "alert" }, ui.failed));
   }
   const current = snapshotValue.current;
   const model = typeof draft.model === "string" ? draft.model : current?.model ?? "";
@@ -208,7 +193,7 @@ function SessionCreateForm() {
     const id = "dsbot-session-create-" + field.name;
     const label = LABELS[field.name] ?? field.name;
     const value = stageValue(draft, field);
-    const disabled = field.editable === false || saving;
+    const disabled = field.editable === false || ui.saving;
     const options = optionsOf(field, snapshotValue, model);
     const fallback = snapshotValue.sources?.[field.name] === "fallback";
     const notes = [];
@@ -228,7 +213,7 @@ function SessionCreateForm() {
         checked: value === true,
         disabled,
         style: S.checkbox,
-        onChange: (event) => stage(field.name, event?.target?.checked === true)
+        onChange: (event) => ui.stage(field.name, event?.target?.checked === true)
       })), notes);
     }
     let control;
@@ -245,7 +230,7 @@ function SessionCreateForm() {
         value: selected,
         disabled,
         style: S.select,
-        onChange: (event) => stage(field.name, event?.target?.value ?? "")
+        onChange: (event) => ui.stage(field.name, event?.target?.value ?? "")
       }, placeholder.concat(children));
     } else {
       control = h(Input, {
@@ -254,26 +239,212 @@ function SessionCreateForm() {
         value: typeof value === "number" ? String(value) : typeof value === "string" ? value : "",
         disabled,
         spellCheck: false,
-        onChange: (event) => stage(field.name, event?.target?.value ?? "")
+        onChange: (event) => ui.stage(field.name, event?.target?.value ?? "")
       });
     }
     return h("div", { key: field.name, style: field.editable === false ? { ...S.field, ...S.readonly } : S.field }, h("label", { style: S.label, htmlFor: id }, label), control, notes);
   };
   const dirty = Object.keys(draft).length > 0;
   const failures = Array.isArray(snapshotValue.failures) ? snapshotValue.failures : [];
-  return h("div", { style: S.panel }, failures.length === 0 ? null : h("ul", { style: S.warnings }, failures.map((failure) => h("li", { key: `${failure.provider}:${failure.message}`, style: S.reason }, `${failure.provider}：${failure.message}`))), h("div", { style: S.panel }, (snapshotValue.fields ?? []).map((field) => renderField(field))), h("div", { style: S.footer }, failed === "" ? null : h("p", { style: S.failed, role: "alert" }, failed), saved ? h("p", { style: S.saved, role: "status" }, "已保存") : null, reordered ? h("p", { style: S.reason, role: "status" }, REORDERED_NOTE) : null, h(Button, {
+  return h("div", { style: S.panel }, failures.length === 0 ? null : h("ul", { style: S.warnings }, failures.map((failure) => h("li", { key: `${failure.provider}:${failure.message}`, style: S.reason }, `${failure.provider}：${failure.message}`))), h("div", { style: S.panel }, (snapshotValue.fields ?? []).map((field) => renderField(field))), h("div", { style: S.footer }, ui.failed === "" ? null : h("p", { style: S.failed, role: "alert" }, ui.failed), ui.saved ? h("p", { style: S.saved, role: "status" }, "已保存") : null, ui.reordered ? h("p", { style: S.reason, role: "status" }, REORDERED_NOTE) : null, h(Button, {
     variant: "primary",
     size: "sm",
-    disabled: !dirty || saving,
+    disabled: !dirty || ui.saving,
     onClick: () => {
-      save();
+      ui.onSave();
     }
-  }, saving ? "保存中…" : "保存")));
+  }, ui.saving ? "保存中…" : "保存")));
+}
+function renderProgressTree(deps, snapshot, draft, ui) {
+  const { Button, Input } = deps;
+  const h = deps.React.createElement;
+  if (snapshot === null) {
+    return h("div", { style: S.panel }, h("p", { style: S.note, role: "status" }, "正在读取进度阈值…"), ui.failed === "" ? null : h("p", { style: S.failed, role: "alert" }, ui.failed));
+  }
+  const fields = Array.isArray(snapshot.fields) && snapshot.fields.length > 0 ? snapshot.fields : buildProgressFields();
+  const renderField = (field) => {
+    const id = "dsbot-session-create-progress-" + field.name;
+    const value = progressValueOf(snapshot, field.name);
+    const disabled = snapshot.disabled === true || ui.saving;
+    const label = field.unit !== undefined && field.unit !== "" ? `${field.label}（${field.unit}）` : field.label;
+    if (field.kind === "boolean") {
+      return h("div", { key: field.name, style: S.field }, h("div", { style: S.toggleRow }, h("label", { style: S.label, htmlFor: id }, label), h("input", {
+        id,
+        type: "checkbox",
+        checked: value === true,
+        disabled,
+        style: S.checkbox,
+        onChange: (event) => ui.stage(field.name, event?.target?.checked === true)
+      })), typeof field.hint === "string" && field.hint.trim() ? h("p", { style: S.hint }, field.hint) : null);
+    }
+    return h("div", { key: field.name, style: S.field }, h("label", { style: S.label, htmlFor: id }, label), h(Input, {
+      id,
+      type: "number",
+      value: typeof value === "number" ? String(value) : String(value ?? ""),
+      disabled,
+      onChange: (event) => {
+        const raw = event?.target?.value ?? "";
+        const parsed = Number(raw);
+        ui.stage(field.name, raw === "" || !Number.isFinite(parsed) ? raw : parsed);
+      }
+    }), typeof field.hint === "string" && field.hint.trim() ? h("p", { style: S.hint }, field.hint) : null);
+  };
+  const dirty = Object.keys(draft).length > 0;
+  return h("div", { style: S.panel }, snapshot.disabled === true ? h("p", { style: S.reason, role: "status" }, snapshot.reason ?? "progress-config.json 无效，进度问询已关闭") : null, h("div", { style: S.panel }, fields.map((field) => renderField(field))), h("div", { style: S.footer }, ui.failed === "" ? null : h("p", { style: S.failed, role: "alert" }, ui.failed), ui.saved ? h("p", { style: S.saved, role: "status" }, "已保存") : null, h(Button, {
+    variant: "primary",
+    size: "sm",
+    disabled: !dirty || ui.saving,
+    onClick: () => {
+      ui.onSave();
+    }
+  }, ui.saving ? "保存中…" : "保存")));
+}
+function createClientBundle(deps) {
+  const { React } = deps;
+  const h = React.createElement;
+  function SessionCreateForm() {
+    const [snapshot, setSnapshot] = React.useState(null);
+    const [draft, setDraft] = React.useState({});
+    const [failed, setFailed] = React.useState("");
+    const [saved, setSaved] = React.useState(false);
+    const [reordered, setReordered] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    React.useEffect(() => {
+      let live = true;
+      (async () => {
+        try {
+          const response = await send(LAUNCH_OPTIONS_ROUTE, "GET");
+          const body = await response.json();
+          if (!live)
+            return;
+          if (!response.ok) {
+            setFailed(failureOf(response, body));
+            return;
+          }
+          const next = body;
+          setSnapshot(next);
+          setReordered(next?.reordered === true);
+        } catch (error) {
+          if (live)
+            setFailed(messageOf(error));
+        }
+      })();
+      return () => {
+        live = false;
+      };
+    }, []);
+    const stage = (name, value) => {
+      setDraft((previous) => ({ ...previous, [name]: value }));
+      setSaved(false);
+    };
+    const save = async () => {
+      const patch = buildLaunchPatch(draft);
+      if (Object.keys(patch).length === 0)
+        return;
+      setSaving(true);
+      setFailed("");
+      setSaved(false);
+      try {
+        const response = await send(LAUNCH_OPTIONS_ROUTE, "POST", patch);
+        const body = await response.json();
+        if (!response.ok) {
+          setFailed(failureOf(response, body));
+          return;
+        }
+        const next = body;
+        setSnapshot(next);
+        setReordered(next?.reordered === true);
+        setDraft({});
+        setSaved(true);
+      } catch (error) {
+        setFailed(messageOf(error));
+      } finally {
+        setSaving(false);
+      }
+    };
+    return renderLaunchTree(deps, snapshot, draft, { failed, saved, reordered, saving, stage, onSave: () => {
+      save();
+    } });
+  }
+  function renderSeat(seat) {
+    if (seat !== null && seat !== undefined && seat.view === "summary")
+      return null;
+    return h(SessionCreateForm, null);
+  }
+  function ProgressConfigForm() {
+    const [snapshot, setSnapshot] = React.useState(null);
+    const [draft, setDraft] = React.useState({});
+    const [failed, setFailed] = React.useState("");
+    const [saved, setSaved] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    React.useEffect(() => {
+      let live = true;
+      (async () => {
+        try {
+          const response = await send(PROGRESS_CONFIG_ROUTE, "GET");
+          const body = await response.json();
+          if (!live)
+            return;
+          if (!response.ok) {
+            setFailed(failureOf(response, body));
+            return;
+          }
+          setSnapshot(body);
+        } catch (error) {
+          if (live)
+            setFailed(messageOf(error));
+        }
+      })();
+      return () => {
+        live = false;
+      };
+    }, []);
+    const stage = (name, value) => {
+      setDraft((previous) => ({ ...previous, [name]: value }));
+      setSaved(false);
+    };
+    const save = async () => {
+      const patch = buildProgressPatch(draft);
+      if (Object.keys(patch).length === 0)
+        return;
+      setSaving(true);
+      setFailed("");
+      setSaved(false);
+      try {
+        const response = await send(PROGRESS_CONFIG_ROUTE, "POST", patch);
+        const body = await response.json();
+        if (!response.ok) {
+          setFailed(failureOf(response, body));
+          return;
+        }
+        setSnapshot(body);
+        setDraft({});
+        setSaved(true);
+      } catch (error) {
+        setFailed(messageOf(error));
+      } finally {
+        setSaving(false);
+      }
+    };
+    return renderProgressTree(deps, snapshot, draft, { failed, saved, saving, stage, onSave: () => {
+      save();
+    } });
+  }
+  return { SessionCreateForm, renderSeat, ProgressConfigForm };
+}
+function defaultDeps() {
+  const React = require("react");
+  const { Button, Input } = require("@deepseek-ai/dsh-client-ui-primitives");
+  return { React, Button, Input };
+}
+var cachedBundle;
+function defaultBundle() {
+  if (cachedBundle === undefined)
+    cachedBundle = createClientBundle(defaultDeps());
+  return cachedBundle;
 }
 function renderSeat(seat) {
-  if (seat !== null && seat !== undefined && seat.view === "summary")
-    return null;
-  return h(SessionCreateForm, null);
+  return defaultBundle().renderSeat(seat);
 }
 
 // client/index.ts

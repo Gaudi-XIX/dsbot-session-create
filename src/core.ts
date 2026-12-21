@@ -491,10 +491,12 @@ function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { per
   if (options.deadlineMinutes === undefined && config.deadlineMinutes !== '') {
     options.deadlineMinutes = config.deadlineMinutes
   }
-  // 位置的定序只在这一处表达：显式参数 > 配置 workspace > 配置 folder。显式给了任何一项就整段跳过，
-  // 两个合并位都不单独补——否则「显式 folder + 配置 workspace」会拼出一个 two-placements。
+  // 位置的定序只在这一处表达：显式参数 > 配置 workDir > 配置 workspace > 配置 folder。显式给了任何一项就整段跳过，
+  // 合并位都不单独补——否则「显式 folder + 配置 workspace」会拼出一个 two-placements。
+  // workDir 是「工作会话落点目录」：设了就把所有没显式给位置的工作会话钉到这一个目录，压过另两个配置默认值。
   if (options.workspace === undefined && options.folder === undefined) {
-    if (config.workspace !== '') options.workspace = config.workspace
+    if (config.workDir !== '') options.folder = config.workDir
+    else if (config.workspace !== '') options.workspace = config.workspace
     else if (config.folder !== '') options.folder = config.folder
   }
   return { permissionFromConfig, presetFromConfig }

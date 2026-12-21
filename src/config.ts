@@ -13,12 +13,14 @@ export type LaunchConfig = {
   preset: string
   team_mode: boolean
   deadlineMinutes: number | ''
-  // 位置默认值（表单里的「工作区」与「未分组」）：
+  // 位置默认值（表单里的「工作会话落点目录」「工作区」与「未分组」）：
+  //   workDir 非空 → 派出去的工作会话统一落到这里（须是已存在的目录），优先于 workspace/folder；
   //   workspace 非空 → 用这个工作区（id 或精确路径），folder 忽略；
   //   workspace 为空、folder 非空 → 用这个文件夹，即「未分组」：会话不加入任何工作区；
-  //   两个都空 → 不提供默认位置，每单必须自己给。
+  //   三个都空 → 不提供默认位置，每单必须自己给。
   workspace: string
   folder: string
+  workDir: string
 }
 
 // preset 字段的两个特殊值（不是宿主里真有的预设名）：
@@ -38,6 +40,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   deadlineMinutes: '',
   workspace: '',
   folder: '',
+  workDir: '',
 }
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG))
@@ -98,6 +101,7 @@ function renderTemplate(config: LaunchConfig): string {
     deadlineMinutes: config.deadlineMinutes,
     workspace: config.workspace,
     folder: config.folder,
+    workDir: config.workDir,
   }, null, 2)
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -112,6 +116,7 @@ function renderTemplate(config: LaunchConfig): string {
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
 // workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
+// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -133,7 +138,7 @@ function validateString(value: unknown, field: string, fallback: string): string
   return trimmed || fallback
 }
 
-// 后来才加进配置的字段（workspace / folder）走这一条：缺省按空串读，写了就必须是字符串。
+// 后来才加进配置的字段（workspace / folder / workDir）走这一条：缺省按空串读，写了就必须是字符串。
 // 老用户的 launch-options.json 只有 6 个键，升级后不能因为缺字段就整单 fail-closed。
 function validateOptionalString(value: unknown, field: string): string {
   if (value === undefined) return ''
@@ -178,6 +183,7 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
 
   const workspaceValue = validateOptionalString(value.workspace, 'workspace')
   const folderValue = validateOptionalString(value.folder, 'folder')
+  const workDirValue = validateOptionalString(value.workDir, 'workDir')
 
   return {
     model,
@@ -188,6 +194,7 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
     deadlineMinutes,
     workspace: workspaceValue,
     folder: folderValue,
+    workDir: workDirValue,
   }
 }
 

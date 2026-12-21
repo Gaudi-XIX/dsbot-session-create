@@ -46,7 +46,7 @@ type Services = {
 }
 
 type Snapshot = {
-  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; deadlineMinutes: number | ''; workspace: string; folder: string }
+  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; deadlineMinutes: number | ''; workspace: string; folder: string; workDir: string }
   template: { model: string; preset: string; permission: string }
   fields: { name: string; kind: string; editable: boolean; value: unknown; reason?: string; options?: { value: string; label: string }[]; hint?: string }[]
   candidates: {
@@ -163,6 +163,7 @@ function configText(overrides: Record<string, unknown> = {}): string {
     deadlineMinutes: '',
     workspace: '',
     folder: '',
+    workDir: '',
     ...overrides,
   }
   return `${JSON.stringify(body, null, 2)}\n`
@@ -226,7 +227,7 @@ function fullServices(): Services {
   }
 }
 
-const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder']
+const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder', 'workDir']
 const ALL_FIELDS = [...EDITABLE, 'title']
 
 describe('设置面板路由', () => {
@@ -252,7 +253,7 @@ describe('设置面板路由', () => {
 })
 
 describe('GET /session-create/launch-options', () => {
-  test('返回 9 行字段视图、五组候选与逐字段 sources', async () => {
+  test('返回 10 行字段视图、五组候选与逐字段 sources', async () => {
     const { path } = await tempConfig('get-host')
     await writeFile(path, configText({ model: 'magpie-gateway/group/pool', preset: 'cordis' }), 'utf8')
     const { ctx, routes } = fakeCtx({ services: fullServices() })
@@ -262,8 +263,8 @@ describe('GET /session-create/launch-options', () => {
     expect(reply.headers['content-type']).toContain('application/json')
     const json = JSON.parse(reply.text) as Snapshot
 
-    // AC2.1 字段集恰为 8 个可改字段 ∪ {title}
-    expect(json.fields.length).toBe(9)
+    // AC2.1 字段集恰为 9 个可改字段 ∪ {title}
+    expect(json.fields.length).toBe(10)
     expect(json.fields.map(field => field.name)).toEqual(ALL_FIELDS)
     expect(json.fields.filter(field => field.editable).map(field => field.name)).toEqual(EDITABLE)
     expect(json.current.preset).toBe('cordis')
@@ -409,7 +410,7 @@ describe('GET /session-create/launch-options', () => {
     const json = JSON.parse(reply.text) as Snapshot
     expect(json.sources.model).toBe('fallback')
     expect(json.sources.effort).toBe('fallback')
-    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'deadlineMinutes', 'folder']) {
+    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'deadlineMinutes', 'folder', 'workDir']) {
       expect(json.sources[name]).toBe('host')
     }
   })
@@ -480,7 +481,20 @@ describe('POST /session-create/launch-options', () => {
       deadlineMinutes: 12,
       workspace: '',
       folder: dir,
+      workDir: '',
     })
+  })
+
+  test('workDir 落盘并可回读：POST 写工作会话落点目录，回读 confirm', async () => {
+    const { dir, path } = await tempConfig('post-workdir')
+    await writeFile(path, configText(), 'utf8')
+    const { ctx, routes } = fakeCtx({ services: fullServices() })
+    installPanel(ctx)
+    const reply = await callRoute(routeOf(routes, PANEL_ROUTE), 'POST', { workDir: dir })
+    expect(reply.status).toBe(200)
+    const json = JSON.parse(reply.text) as Snapshot
+    expect(json.current.workDir).toBe(dir)
+    expect(loadLaunchConfig({ env: { [LAUNCH_OPTIONS_ENV]: path }, log: () => {} }).workDir).toBe(dir)
   })
 
   test('文件不存在时先按模板生成，再写字段', async () => {
@@ -535,6 +549,7 @@ describe('POST /session-create/launch-options', () => {
       { body: { team_mode: 'yes' }, hint: 'team_mode 必须是布尔值' },
       { body: { preset: 'nope' }, hint: '未知的 preset' },
       { body: { workspace: 'ws-missing' }, hint: '未知的 workspace' },
+      { body: { workDir: 'no-such-work-dir-9f3a' }, hint: '不是已存在的目录' },
       { body: { deadlineMinutes: 0 }, hint: 'deadlineMinutes 必须是空串或正有限数' },
       { body: { folder: 'C:\\definitely\\not\\a\\folder' }, hint: '不是已存在的目录' },
       { body: { model: 'not-a-model-ref' }, hint: 'provider/model' },

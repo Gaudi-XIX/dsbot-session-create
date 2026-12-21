@@ -10,6 +10,7 @@ export type FieldName =
   | 'deadlineMinutes'
   | 'workspace'
   | 'folder'
+  | 'workDir'
   | 'title'
 
 /** title 由每单显式给定，不在 launch-options 里，POST 体也不含它。 */
@@ -45,7 +46,7 @@ export type CandidateSet = {
 
 export type ModelFailure = { provider: string; message: string }
 
-/** 8 个可改字段的当前值（= LaunchConfig）。 */
+/** 9 个可改字段的当前值（= LaunchConfig）。 */
 export type LaunchView = {
   model: string
   effort: string
@@ -55,6 +56,7 @@ export type LaunchView = {
   deadlineMinutes: number | ''
   workspace: string
   folder: string
+  workDir: string
 }
 
 export type SourceName = EditableFieldName
@@ -64,7 +66,7 @@ export type SourceKind = 'host' | 'fallback'
 export type PanelSnapshot = {
   current: LaunchView
   template: LaunchView
-  /** 恰 9 行。 */
+  /** 恰 10 行。 */
   fields: FieldView[]
   candidates: CandidateSet
   sources: Record<SourceName, SourceKind>
@@ -73,7 +75,7 @@ export type PanelSnapshot = {
   reordered?: boolean
 }
 
-/** POST 体：8 个可改字段的可选子集。 */
+/** POST 体：9 个可改字段的可选子集。 */
 export type FieldPatch = Partial<Record<EditableFieldName, string | number | boolean>>
 
 /** 非 200 的响应体。 */

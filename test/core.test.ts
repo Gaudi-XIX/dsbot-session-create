@@ -339,6 +339,7 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
       deadlineMinutes: '',
       workspace: '',
       folder: '',
+      workDir: '',
       ...config,
     }), 'utf8')
     try {
@@ -420,6 +421,50 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
 
   test('配置里的 folder 不是已存在目录 → folder-missing，不建会话', async () => {
     await withConfig({ folder: 'C:\\definitely\\not\\a\\folder' }, async (path) => {
+      const { ctx, calls } = fakeCtx(ws)
+      await expect(createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })).rejects.toMatchObject({ code: 'folder-missing' })
+      expect(calls.create).toHaveLength(0)
+    })
+  })
+
+  // 工作会话落点目录（workDir）：设了就压过配置 workspace/folder，把没显式给位置的工作会话钉到该目录。
+  test('配置 workDir 补位置，且压过配置 workspace/folder', async () => {
+    const workDir = await tempFolder()
+    try {
+      await withConfig({ workDir, workspace: 'ws-1' }, async (path) => {
+        const { ctx, calls } = fakeCtx(ws)
+        const result = await createSessionIn(ctx, base, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.cwd).toBe(workDir)
+        expect(result.placement).toContain(workDir)
+      })
+    } finally {
+      await rm(workDir, { recursive: true, force: true })
+    }
+  })
+
+  test('显式 folder 压过配置 workDir', async () => {
+    const workDir = await tempFolder()
+    const explicit = await tempFolder()
+    try {
+      await withConfig({ workDir }, async (path) => {
+        const { ctx, calls } = fakeCtx(ws)
+        await createSessionIn(ctx, { ...base, folder: explicit }, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.cwd).toBe(explicit)
+      })
+    } finally {
+      await rm(workDir, { recursive: true, force: true })
+      await rm(explicit, { recursive: true, force: true })
+    }
+  })
+
+  test('配置里的 workDir 不是已存在目录 → folder-missing，不建会话', async () => {
+    await withConfig({ workDir: 'C:\\definitely\\not\\a\\folder' }, async (path) => {
       const { ctx, calls } = fakeCtx(ws)
       await expect(createSessionIn(ctx, base, {
         env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },

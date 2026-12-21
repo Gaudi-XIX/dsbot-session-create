@@ -170,7 +170,8 @@ var DEFAULT_LAUNCH_CONFIG = {
   team_mode: false,
   deadlineMinutes: "",
   workspace: "",
-  folder: ""
+  folder: "",
+  workDir: ""
 };
 var CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG));
 function hostInitialConfig(host) {
@@ -209,7 +210,8 @@ function renderTemplate(config) {
     team_mode: config.team_mode,
     deadlineMinutes: config.deadlineMinutes,
     workspace: config.workspace,
-    folder: config.folder
+    folder: config.folder,
+    workDir: config.workDir
   }, null, 2);
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -224,6 +226,7 @@ function renderTemplate(config) {
 // deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
 // workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
+// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -284,6 +287,7 @@ function validateLaunchConfig(value) {
   }
   const workspaceValue = validateOptionalString(value.workspace, "workspace");
   const folderValue = validateOptionalString(value.folder, "folder");
+  const workDirValue = validateOptionalString(value.workDir, "workDir");
   return {
     model,
     effort,
@@ -292,7 +296,8 @@ function validateLaunchConfig(value) {
     team_mode: teamMode,
     deadlineMinutes,
     workspace: workspaceValue,
-    folder: folderValue
+    folder: folderValue,
+    workDir: workDirValue
   };
 }
 function configPath(options) {
@@ -1236,7 +1241,9 @@ function mergeLaunchConfig(options, config) {
     options.deadlineMinutes = config.deadlineMinutes;
   }
   if (options.workspace === undefined && options.folder === undefined) {
-    if (config.workspace !== "")
+    if (config.workDir !== "")
+      options.folder = config.workDir;
+    else if (config.workspace !== "")
       options.workspace = config.workspace;
     else if (config.folder !== "")
       options.folder = config.folder;
@@ -3471,7 +3478,8 @@ var EDITABLE_FIELDS = [
   "team_mode",
   "deadlineMinutes",
   "workspace",
-  "folder"
+  "folder",
+  "workDir"
 ];
 var BODY_LIMIT_BYTES = 64 * 1024;
 function serviceOf(host, name) {
@@ -3730,6 +3738,13 @@ function buildFields(current, template, candidates, modelState) {
       hint: current.workspace === "" ? "工作区选「未分组」时用这个文件夹（须是已存在的目录）" : "工作区非空时本字段不生效"
     },
     {
+      name: "workDir",
+      kind: "text",
+      editable: true,
+      value: current.workDir,
+      hint: current.workDir === "" ? "工作会话落点目录：填一个已存在的目录，所有没显式给位置的工作会话都落到这里（优先于工作区/文件夹）" : `工作会话落点目录：${current.workDir}`
+    },
+    {
       name: "title",
       kind: "text",
       editable: false,
@@ -3763,7 +3778,8 @@ async function readSnapshot(host, extra = {}) {
     team_mode: "host",
     deadlineMinutes: "host",
     workspace: workspaceState.source,
-    folder: "host"
+    folder: "host",
+    workDir: "host"
   };
   const snapshot = {
     current,
@@ -3926,6 +3942,11 @@ async function readPatch(host, body) {
   if (typeof patch.folder === "string" && patch.folder !== "") {
     if (!await isFolder(patch.folder)) {
       throw new SessionCreateError("config-invalid", `folder 不是已存在的目录：${patch.folder}`);
+    }
+  }
+  if (typeof patch.workDir === "string" && patch.workDir !== "") {
+    if (!await isFolder(patch.workDir)) {
+      throw new SessionCreateError("config-invalid", `workDir 不是已存在的目录：${patch.workDir}`);
     }
   }
   return patch;

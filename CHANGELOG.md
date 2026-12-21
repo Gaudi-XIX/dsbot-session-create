@@ -6,6 +6,13 @@
 
 > 产品对齐（PRODUCT.md 第 2、4 条）：本段不绑新版本号，补两条文档与测试口径——回执去重键第二分量的混合单位说明，以及测试临时根 `.tmp` 零残留的机械断言。
 
+**新增配置项 `workDir`（工作会话落点目录）**
+
+- **成因**：Bot 会话留在 `D:\DSBOT`，派出去的工作会话需要统一落到一个独立目录（如 `D:\work-session`）两边分开。此前 `launch-options.json` 只有通用的 `workspace`/`folder` 两个默认位置键，没有专门表达「工作会话落点目录」的项，用户得借用 `folder` 且含义不清。
+- **改动**：`src/config.ts` 的 `LaunchConfig` 8→9（新增 `workDir: string`），`DEFAULT_LAUNCH_CONFIG`、模板 JSON 与模板注释同批改；`workDir` 走既有的 `validateOptionalString`（缺省空串、写了必须是字符串），老配置照旧可读。`src/core.ts` 的 `mergeLaunchConfig` 位置定序由「显式 > 配置 workspace > 配置 folder」改为「显式 > 配置 workDir > 配置 workspace > 配置 folder」——`workDir` 非空时以 `folder` 位注入（`options.folder = config.workDir`），显式参数仍最高优先。`src/panel.ts`：`EDITABLE_FIELDS` 加 `workDir`、`buildFields` 加一行文本字段、`sources` 标 `host`、`readPatch` 加「非空必须是已存在目录」校验（与 `folder` 同口径）。`client/types.ts` 的 `FieldName`/`LaunchView` 加 `workDir`；`client/config-form.ts` 的 `LABELS` 加「工作会话落点目录」。字段数 8→9、快照 fields 9 行→10 行，相关注释与断言同批改。`README.md` 配置表、定序说明、表单与 GET/POST 描述同批更新。
+- **边界**：`preset`/`permission`/`model`/`effort` 等其余键语义不动；`workDir` 只是多一个默认位置来源，不改变工具显式参数优先的既有规则。设为非空且目录不存在时按 `folder-missing` 整单失败、不建会话（与 `folder` 一致）。改动须重启宿主装载新代码后才在运行态生效；`launch-options.json` 里此刻没有 `workDir` 键，需重启后经设置表单保存或直接改文件填入。
+- **实测读数**：`bun test` = 427 pass / 0 fail / 1709 expect / 13 files（基线 423 pass，净增 4 例：panel 1 条 POST 落盘回读、core 3 条位置定序）；`bun run build`（bun 1.3.13）→ `index.js` 191,700 字节（sha256 `7aa96ee9d5d2d3e7db4a74245af17983ca1a3a58d41a82bfda8633177556bf44`）；`bun run build:client` → `dist/client.js` 19,928 字节（sha256 `49319dad4b0d49a05825cb21207521cd7e021291bcecf2519c69f5dea3264b81`）。**注意**：`dist/client.js` 此前自 `10f897c`（客户端进度阈值表单入源码）起一直没重建，HEAD 产物缺整块进度表单；本次重建把它一并补进，故 `dist/client.js` 的 diff 比「只加 workDir 一行标签」大，属补回既有源码而非本卡新增。
+
 **文档与测试口径补正**
 
 - **回执去重键单位补正**（`README.md`）：`receiptId = <sessionId>@<headSeq>` 的第二分量是**混合单位**——能读到终态 assistant 回复的收口账（有标记的完成回执、末条无标记的记废）取该条消息的事件序号 `reply.seq`；读不到回复的记废与异常收尾的结局账取收口时刻 `endTime`（毫秒）。同步改写 README「记什么」字段括注、「去重键」说明，以及「派活方已读过终态就不再重投」一节的门限适用面（`lastReadSeq >= headSeq` 只对能读到终态消息的完成回执成立）。形参正名 `terminalKey` 见 0.17.0「回执去重键正名」条。

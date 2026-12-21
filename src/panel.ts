@@ -1,8 +1,8 @@
 // 设置面板（宿主半边）：把「新会话的默认启动参数」做成一张能整份改的表单。
 //
 // 表单本体在客户端半边（client/，挂在插件详情页的两个 slots 上），本文件只提供两条端点：
-//   GET  /session-create/launch-options  → PanelSnapshot（当前值 + 模板初值 + 9 行字段视图 + 候选 + sources）
-//   POST /session-create/launch-options  → 收 8 个可改字段的可选子集，写盘后回读校验，回同一份快照
+//   GET  /session-create/launch-options  → PanelSnapshot（当前值 + 模板初值 + 10 行字段视图 + 候选 + sources）
+//   POST /session-create/launch-options  → 收 9 个可改字段的可选子集，写盘后回读校验，回同一份快照
 // 同级路径上的旧 HTML 页面已移除（design D-5）：配置入口只有插件详情页一处。
 //
 // 为什么 GET 与 POST 是**一条** register 而不是两条：宿主 WebServer 的「重复 (kind, path)
@@ -40,7 +40,7 @@ export const FALLBACK_PERMISSION = 'danger-full-access'
 // 「未分组」不是魔法值：workspace 写空串，位置取 folder 那一列（design C-2）。
 export const UNGROUPED_LABEL = '未分组'
 
-// 表单能改的 8 个字段，顺序即快照里 fields 的顺序（第 9 行 title 只读，由 buildFields 追加）。
+// 表单能改的 9 个字段，顺序即快照里 fields 的顺序（第 10 行 title 只读，由 buildFields 追加）。
 export const EDITABLE_FIELDS = [
   'model',
   'effort',
@@ -50,6 +50,7 @@ export const EDITABLE_FIELDS = [
   'deadlineMinutes',
   'workspace',
   'folder',
+  'workDir',
 ] as const
 
 export type EditableField = (typeof EDITABLE_FIELDS)[number]
@@ -89,7 +90,7 @@ export type PanelSnapshot = {
   current: LaunchConfig
   /** 首次生成模板时各字段会写什么（宿主「新建会话」的当前默认；与实际落盘无关时也不写盘）。 */
   template: LaunchConfig
-  /** 9 行：8 个可改字段 + 只读的 title。 */
+  /** 10 行：9 个可改字段 + 只读的 title。 */
   fields: FieldView[]
   candidates: CandidateSet
   /** 逐字段标注候选是宿主给的还是内置兜底。 */
@@ -437,6 +438,15 @@ function buildFields(
         : '工作区非空时本字段不生效',
     },
     {
+      name: 'workDir',
+      kind: 'text',
+      editable: true,
+      value: current.workDir,
+      hint: current.workDir === ''
+        ? '工作会话落点目录：填一个已存在的目录，所有没显式给位置的工作会话都落到这里（优先于工作区/文件夹）'
+        : `工作会话落点目录：${current.workDir}`,
+    },
+    {
       name: 'title',
       kind: 'text',
       editable: false,
@@ -473,6 +483,8 @@ async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } =
     workspace: workspaceState.source,
     // folder 是纯文本框：它不查任何宿主注册表，所以永远是 host（工作区注册表缺失只影响 workspace 那一列）。
     folder: 'host',
+    // workDir 同 folder：纯文本框，不查宿主注册表。
+    workDir: 'host',
   }
   const snapshot: PanelSnapshot = {
     current,
@@ -647,6 +659,11 @@ async function readPatch(host: PanelHostCtx, body: Record<string, unknown>): Pro
       throw new SessionCreateError('config-invalid', `folder 不是已存在的目录：${patch.folder}`)
     }
   }
+  if (typeof patch.workDir === 'string' && patch.workDir !== '') {
+    if (!(await isFolder(patch.workDir))) {
+      throw new SessionCreateError('config-invalid', `workDir 不是已存在的目录：${patch.workDir}`)
+    }
+  }
   return patch
 }
 
@@ -719,7 +736,7 @@ export function installPanel(ctx: unknown): void {
     inject.call(host, ['webServer'], (inner: unknown) => {
       const webServer = (inner as { webServer?: WebServerLike } | undefined)?.webServer
       if (webServer === undefined || typeof webServer.register !== 'function') return
-      // 端点按匿名准入：表单是给人用的，没有凭据也打得开。能写的东西只有配置里那 8 个字段，
+      // 端点按匿名准入：表单是给人用的，没有凭据也打得开。能写的东西只有配置里那 9 个字段，
       // 不含凭据与路径。重复 (kind, path) 会抛（同一插件被加载两次），吞掉即可：路由是幂等的。
       try {
         webServer.register?.({

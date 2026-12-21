@@ -79,6 +79,7 @@ describe('launch-options.json 本地启动配置', () => {
       deadlineMinutes: 12,
       workspace: '',
       folder: '',
+      workDir: '',
     })
   })
 
@@ -99,7 +100,7 @@ describe('launch-options.json 本地启动配置', () => {
     expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
   })
 
-  test('位置两个字段：写字符串即生效，模板里带它们的注释与键', async () => {
+  test('位置三个字段：写字符串即生效，模板里带它们的注释与键', async () => {
     const dir = await mkdtemp(join(caseRoot, 'placement-'))
     const path = join(dir, LAUNCH_OPTIONS_FILE)
     await writeFile(path, JSON.stringify({
@@ -111,18 +112,22 @@ describe('launch-options.json 本地启动配置', () => {
       deadlineMinutes: '',
       workspace: 'ws-1',
       folder: 'C:\\proj',
+      workDir: 'C:\\work-session',
     }))
     const loaded = loadLaunchConfig({ env: envOf(path), log: () => {} })
     expect(loaded.workspace).toBe('ws-1')
     expect(loaded.folder).toBe('C:\\proj')
+    expect(loaded.workDir).toBe('C:\\work-session')
 
     const fresh = join(dir, 'fresh', LAUNCH_OPTIONS_FILE)
     loadLaunchConfig({ env: envOf(fresh), log: () => {} })
     const text = await readFile(fresh, 'utf8')
     expect(text).toContain('"workspace": ""')
     expect(text).toContain('"folder": ""')
+    expect(text).toContain('"workDir": ""')
     expect(text).toContain('// workspace: 空串＝未分组')
     expect(text).toContain('// folder: 只在 workspace 为空时生效')
+    expect(text).toContain('// workDir: 工作会话落点目录')
   })
 
   test('未知字段、错类型、坏 model、非正 deadline 一律 config-invalid', async () => {
@@ -140,6 +145,7 @@ describe('launch-options.json 本地启动配置', () => {
       '{"team_mode":"true"}',
       '{"workspace":42}',
       '{"folder":true}',
+      '{"workDir":42}',
       '[]',
       '{broken',
     ]
@@ -193,6 +199,7 @@ describe('launch-options.json 本地启动配置', () => {
       deadlineMinutes: '',
       workspace: '',
       folder: '',
+      workDir: '',
     })
     const text = await readFile(path, 'utf8')
     expect(text).toContain('"model": "prov-a/grp/pool"')
@@ -210,6 +217,7 @@ describe('launch-options.json 本地启动配置', () => {
       deadlineMinutes: '',
       workspace: '',
       folder: '',
+      workDir: '',
     })
   })
 
