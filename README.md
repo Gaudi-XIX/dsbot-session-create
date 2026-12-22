@@ -30,7 +30,7 @@ DS Bot 的 Chief 能把活派给别的 Bot（`message_bot`），但派不进「�
 ## 工具
 
 ```
-create_session(title, prompt, workspace? | folder?, preset?, requires?, permission?, model?, effort?, team_mode?, deadlineMinutes?)
+create_session(title, prompt, workspace? | folder?, preset?, requires?, permission?, model?, effort?, team_mode?)
 session_message(sessionId, message)
 read_session_transcript(sessionId, last?)
 list_dispatched_sessions(limit?, all?)
@@ -52,7 +52,6 @@ list_dispatched_sessions(limit?, all?)
 | `model` | 否 | 写成 `provider/model`；不写就跟随宿主全局默认（不调 `selectModel`，也不会把默认钉成付费模型）（除非 `launch-options.json` 的 `model` 非空） |
 | `effort` | 否 | 推理档位；只在 `model` 也显式给出时随 `selectModel` 一起透传（`reasoningEffort`），不传则沿用派活会话自己的档位；不钉模型时此参数不起作用（除非 `launch-options.json` 的 `effort` 非空） |
 | `team_mode` | 否 | `true` = 建会话后、投提示词前调宿主的 agent-team 能力开团队模式；宿主没有这个能力就归档会话、整单失败（fail-closed）（不传时吃 `launch-options.json` 的 `team_mode`，它默认 `false`） |
-| `deadlineMinutes` | 否 | 这单派活的 deadline watch 时长（分钟）；不传则读本地 `launch-options.json`，再不济按台账历史算，见「启动选项（launch-options.json）」与「插件自管的 deadline 兜底」 |
 
 `workspace` 和 `folder` **必须给且只能给一个**。
 
@@ -114,23 +113,22 @@ $DSH_HOME/bot/session-create/launch-options.json      # 可用 DSH_SESSION_CREAT
 | `permission` | `"danger-full-access"` | 派出去的会话默认开的权限档 |
 | `preset` | `"auto"` | 默认 agent 预设。`"auto"`＝每次派单时取宿主当前默认档、取不到兜底 `standard`；`"default"`＝不读宿主默认档、直接按 `standard` 建；其余＝档名 |
 | `team_mode` | `false` | `true` = 每单派送都开宿主 agent-team 模式 |
-| `deadlineMinutes` | `""` | 空 = 自动（按台账历史算）；填正整数则固定为该分钟数 |
 | `workspace` | `""` | 默认工作区（id 或精确路径）。空 = 未分组（会话不加入任何工作区） |
 | `folder` | `""` | 默认文件夹，只在 `workspace` 为空时生效。两个都空 = 不提供默认位置，每单必须自己给 |
 | `workDir` | `""` | 工作会话落点目录。非空 = 所有没显式给位置的工作会话统一落到这个已存在的目录，优先于 `workspace`/`folder`（三者都空 = 每单必须自己给位置） |
 
-优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法、`deadlineMinutes` 非正数）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
+优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
 
 位置字段的定序：显式 `workspace`/`folder` > 配置 `workDir` > 配置 `workspace` > 配置 `folder`；显式给了任何一项就整段跳过配置。四个都没给才报 `no-placement`——判定落在配置合并之后，所以配置里的默认位置真能补上这一单没给的位置。`workDir` 是给「工作会话统一落一个独立目录」用的：设了它，Bot 派出去、又没显式指定位置的工作会话都落到这里，与留在 `D:\DSBOT` 的 Bot 会话分开。
 
 #### 配置表单（插件详情页）
 
-配置入口是**插件详情页里的表单**（客户端半边 `dist/client.js`），不再是宿主自渲染的 HTML 页。表单把上面 9 个字段摆成一张表：`model` / `effort` 优先是下拉（候选来自宿主模型目录，目录拿不到才退成文本输入并在旁边标注兜底），`preset` / `permission` / `workspace` 恒为下拉（拿不到时分别退成随包五档、`danger-full-access` 单档、只留「未分组」），`team_mode` 是开关，`deadlineMinutes` 是数字框，`workspace` 下拉第 0 项是「未分组」，`folder` / `workDir` 是文本框；`title` 是只读行（每单必带，不进这份配置）。保存一次提交改动的字段，写盘后回读校验。
+配置入口是**插件详情页里的表单**（客户端半边 `dist/client.js`），不再是宿主自渲染的 HTML 页。表单把上面 8 个字段摆成一张表：`model` / `effort` 优先是下拉（候选来自宿主模型目录，目录拿不到才退成文本输入并在旁边标注兜底），`preset` / `permission` / `workspace` 恒为下拉（拿不到时分别退成随包五档、`danger-full-access` 单档、只留「未分组」），`team_mode` 是开关，`workspace` 下拉第 0 项是「未分组」，`folder` / `workDir` 是文本框；`title` 是只读行（每单必带，不进这份配置）。保存一次提交改动的字段，写盘后回读校验。
 
 表单的数据通道是插件自己的两条宿主路由（宿主装了 `webServer` 才注册；没有就整块静默跳过，插件其余部分照常）：
 
-- `GET /session-create/launch-options` —— 返回 `{ current, template, fields, candidates, sources, failures }`：10 行字段视图、五组候选（preset / permission / workspace / model / effort）、逐字段标注候选来自宿主还是内置兜底。
-- `POST /session-create/launch-options` —— body 是 9 个可改字段的**可选子集**；未知字段、错类型、未知 `preset`、未知 `workspace`、`deadlineMinutes` 非正有限数、`folder` / `workDir` 不是已存在目录、坏 body 一律 `400` + `{ error }`，一个字节都不写。
+- `GET /session-create/launch-options` —— 返回 `{ current, template, fields, candidates, sources, failures }`：9 行字段视图、五组候选（preset / permission / workspace / model / effort）、逐字段标注候选来自宿主还是内置兜底。
+- `POST /session-create/launch-options` —— body 是 8 个可改字段的**可选子集**；未知字段、错类型、未知 `preset`、未知 `workspace`、`folder` / `workDir` 不是已存在目录、坏 body 一律 `400` + `{ error }`，一个字节都不写。
 
 写盘走临时文件 + `rename` 原子替换：逐字段按行找唯一命中行只换值，文件里其余字段与整行注释原样保留；找不到唯一命中行时整份重排（宁可丢注释也不留坏文件），并在响应里回 `reordered: true`。写后回读校验，回读不一致报 `write-verify-failed`。GET 与 POST 是同一个 handler 按 `req.method` 分派——宿主对重复的 `(kind, path)` 直接抛错，不能注册成两条 route。
 
@@ -167,7 +165,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 读回回执与「已读/已通知」标记**也是追加**：不重写整份台账，只在末尾再追加一条带新字段的同行记录，读取时按 `sessionId` 后写的覆盖先写的（`readLedger`）。并发的两条派活线因此不会互相覆盖，也不会留下 `.tmp-` 孤儿文件。
 
-**标记批量落盘**：`markRead` / `markNotified` 只改内存里的账槽，攒 **600 ms** 一拍、一次 `appendFile` 写完整队（同一会话多次标记合并成一行，后写覆盖前写）。窗口可用 `DSH_SESSION_CREATE_MARK_FLUSH_MS` 覆盖，夹在 100–5000 ms；`flushLedgerWrites()` 供收口与测试显式冲一次。代价是硬杀进程最多丢一个窗口内的标记——进程内的重复投递另有 `notified` 集合挡着，跨实例靠 `notifiedAt` / `lastReadSeq`，窗口化的后果只是「重启后可能补投一条已经投过的回执」，不改变任何一条投递判定的方向。台账修剪也从「每次追加都跑」挪到这一拍上按需跑（`index.size > 100` 才剪），100 会话上限、回执账引用保护、deadline 样本下限与记废补账的语义一字未动；只 append 不标记的进程靠冷启动第一次追加挂起来的那一拍建槽并修剪，不会无界增长。
+**标记批量落盘**：`markRead` / `markNotified` 只改内存里的账槽，攒 **600 ms** 一拍、一次 `appendFile` 写完整队（同一会话多次标记合并成一行，后写覆盖前写）。窗口可用 `DSH_SESSION_CREATE_MARK_FLUSH_MS` 覆盖，夹在 100–5000 ms；`flushLedgerWrites()` 供收口与测试显式冲一次。代价是硬杀进程最多丢一个窗口内的标记——进程内的重复投递另有 `notified` 集合挡着，跨实例靠 `notifiedAt` / `lastReadSeq`，窗口化的后果只是「重启后可能补投一条已经投过的回执」，不改变任何一条投递判定的方向。台账修剪也从「每次追加都跑」挪到这一拍上按需跑（`index.size > 100` 才剪），100 会话上限、回执账引用保护与记废补账的语义一字未动；只 append 不标记的进程靠冷启动第一次追加挂起来的那一拍建槽并修剪，不会无界增长。
 
 **读缓存与失效边界**：台账、回执账、`bot/state.json` 共用一层 stat 键缓存（`src/file-cache.ts`），键是 `dev:ino:size:mtimeNs:ctimeNs` 五值全等（bigint stat 的纳秒字段）——文件没变就直返上次解析结果（0 次 `readFile`、0 次 `JSON.parse`），追加/原地截断改 `size` + `mtimeNs`、`tmp`+`rename` 整份重写换 `ino`，同尺寸同 tick 原地改写由纳秒 `ctimeNs` 兜住，三类外部写者都能检出。**Windows 边界**：同尺寸原地改写且系统不推进时间戳的极端情形，纯 stat 键无法区分（正常写路径是 `tmp`+`rename` 换 `ino`；测试用尺寸变化覆盖可检出面）。**退化面**：若账落在 `ino` 恒 0 或时间戳只有秒级分辨率的文件系统（FAT / 部分网络盘）上，这个谓词会退化成 `size` 单格——同字节数的整份重写可能漏看。本机唯一载体是 NTFS（实测各格都是真值格），不为退化盘加兜底分支。
 
@@ -240,7 +238,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 **投递目标是派活 Bot 的当前会话，不是派单那刻的 id**：0.13.1 起回执按台账里的 `dispatcherBotId` 解析目标——① 该 Bot 此刻的 `sessionId`；②「`bots[*].sessionId` 等于台账 id」反查；③ `bots[*].segments[].sessionId` 唯一命中；④ 都不命中才退回台账 id。只有解析结果确实等于该 Bot 当前会话（权威目标）时才写 `notifiedAt` 并 `delivered`；Bot 已知、但目标不是它此刻的会话时，只投一次并记 `deliveredTo` + `ghostDeliveredAt`，账仍 `pending`、继续重试，不把回执静默结清在没人读的旧段上。插件够不着派活方的上游——结论送到派活 Bot 之后怎么转给最初的请求方，由宿主的回合路由决定，不在本插件内。
 
-- **异常收尾另投结局回执**（0.15.0）：`aborted`（关停/叫停）、`interrupted`（重启掐断）、`error`、`blocked`、`max-tokens`、以及认不出来的取值，不进静默窗口、也不走上面那条「读正文找标记」的路——宿主 `turn/end` 直报的 `reason` 就是这一单的结论，插件当场记一条结局账（`ending`）并投一条 `[DISPATCH ENDED: <kind>]`（`captureEnding` + `deliver` 的 `isEnding` 分支）。结局回执不套「终态已读免推」，也不写 `notifiedAt`（免得把「派活到结局」的短时长混进 deadline 样本）。`ended <stamp>` 括号里的 `reason` 就是 kind，宿主没给时记 `unknown`。取值来自 2026-11-03 全扫本机 `<DSH_HOME>/data/sessions/**`（当日 1,740 份文件、7,851 条 `turn/end`）的统计：`completed` 6,914 / `aborted` 464 / `error` 171 / `blocked` 153 / `interrupted` 121 / `max-tokens` 29。
+- **异常收尾另投结局回执**（0.15.0）：`aborted`（关停/叫停）、`interrupted`（重启掐断）、`error`、`blocked`、`max-tokens`、以及认不出来的取值，不进静默窗口、也不走上面那条「读正文找标记」的路——宿主 `turn/end` 直报的 `reason` 就是这一单的结论，插件当场记一条结局账（`ending`）并投一条 `[DISPATCH ENDED: <kind>]`（`captureEnding` + `deliver` 的 `isEnding` 分支）。结局回执不套「终态已读免推」，也不写 `notifiedAt`。`ended <stamp>` 括号里的 `reason` 就是 kind，宿主没给时记 `unknown`。取值来自 2026-11-03 全扫本机 `<DSH_HOME>/data/sessions/**`（当日 1,740 份文件、7,851 条 `turn/end`）的统计：`completed` 6,914 / `aborted` 464 / `error` 171 / `blocked` 153 / `interrupted` 121 / `max-tokens` 29。
 - **还在等自己派的活就不算收口**：台账里 `dispatcherSessionId` 指向它、宿主又报着没停的子会话，说明它是在等它们（`firstBusyChild`，门三）。等的时候不投；子会话停下、它被叫醒再跑一轮、这一轮没有在跑的子会话，才投。
 - **正常收尾无标记一律不投**：既包括「这一轮干完了、还在等自己派出去的活」，也包括「忘了写标记」；正文中间引用标记同样不算（只认末尾）。另外，`page` 不在宿主服务面、`page` 抛错或超时、拿不到 `seq`、末条 `assistant` 正文为空——都发声一行日志后**不投**（异常收尾不受这条约束：它的结论来自 `reason`，正文只用来带一行「可能不完整的末行输出」）。宁可漏一条，也不投一条假回执。
 
@@ -248,19 +246,9 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 回执走 `queue` 不走 `steer`：它是给派活人的旁路通报，排到下一轮，不去打断他手头正在跑的那一轮。
 
-#### 插件自管的 deadline 兜底
-
-回执本身由 receipt outbox 保证送达（只要这一单产出过终态标记，见上一节）；这一节是**过期待办提醒**——每单派送时插件自己建一条 deadline watch，派活方**不再碰任何调度任务**（不写 `schedule.json`、不取 `ctx.schedule`、不新增第二个定时器槽）。
-
-- **谁建谁关**：插件在派送落账成功后自动入账一条 watch；同一单的回执投出去（或派活方已读过终态）时顺手关掉。到点还没收口，插件向派活方投**一次**「超时请人介入」，不会反复催。
-- **时长哪来**：优先级是工具显式参数 `deadlineMinutes` > `launch-options.json` 的 `deadlineMinutes` > 台账历史（**近 30 条**有效样本派活时长的 p95 × 1.2，向上取整到分钟）。样本不足 5 条时不出 watch，结果里如实说 `fewer than 5 completed dispatches are on the ledger`；台账写失败或 outbox 关掉（`DSH_SESSION_CREATE_OUTBOX_DISABLE=1`）也如实说明，不假装建了。
-- **检查节奏**：默认每 60 秒查一次（`deadlineCheckMs` 可注入），与回执退避、进度扫描**共用同一个单槽定时器**；三类债（回执账上的 pending、deadline watch、台账上还没有终态的派单）全空才摘掉定时器——任一类在场都会续排。到点时若会话还在跑、或还有忙着的子会话，就只读续排下一次检查，不打扰。
-- **台账里没有这一单时**：watch 最多再查 5 次（`ORPHAN_WATCH_MAX_CHECKS`，每次一个检查间隔），仍没有就 `abandoned (record-gone)` 关账——否则它会变成一个永远续排的定时器。台账**读不出来**（权限、路径是目录）不算孤儿：读失败不累加次数、watch 照旧等着。
-- **重启兜底**：watch 与回执同账（`receipt-outbox.json`），宿主重启后由 `reconcile()` 扫盘重建，不会因为重启丢掉这笔提醒债。
-
 #### 回执落盘与重启补投（receipt outbox）
 
-「欠派活方一条回执」这件事原先只活在被派会话收工那一刻的进程内存里：静默窗口没到就重启、或宿主当场被杀，这一单的回执就永远丢了，派活方只能靠 deadline 提醒自救。0.12.0 起先把这笔债写到盘上，再由盘上补投（`src/outbox.ts`，接线在 `src/core.ts` 的 `createDispatchNotifier`）。
+「欠派活方一条回执」这件事原先只活在被派会话收工那一刻的进程内存里：静默窗口没到就重启、或宿主当场被杀，这一单的回执就永远丢了，派活方只能靠别处提醒。0.12.0 起先把这笔债写到盘上，再由盘上补投（`src/outbox.ts`，接线在 `src/core.ts` 的 `createDispatchNotifier`）。
 
 - **落点**：与派送台账**同目录**的 `receipt-outbox.json`（跟着台账走，见下条两个 env）。整份文件是一个 `ReceiptEntry[]`，原子替换写入（`tmp` + `rename`），不会出现半截账。
 - **两个 env**：`DSH_SESSION_CREATE_OUTBOX` 覆盖落点路径；`DSH_SESSION_CREATE_OUTBOX_DISABLE=1` 关掉记账（投递照旧，只是重启后不再补投）。
@@ -269,47 +257,15 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 - **记账点前移到 `turn/end`**：不等 120 秒静默窗口。崩溃窗口从「整整一个静默期」缩到「一次 page 读取」，并且「欠不欠」与「能不能投」解耦——门四之后的任何一道门失败都不再丢账。
 - **重启补投的触发点只有一处**：`installDispatchNotify()` 挂完 `session/event` 监听立刻 `reconcile()` 扫一遍盘（重试另有独立的单槽定时器回调，不算补投触发点）。进程刚起时内存里没有任何待投状态，这是唯一能重建它的时机。
 - **收口口径**：投出去了就 `delivered`；派活方没了/自派自就 `abandoned (dispatcher-gone)`；同会话来了新终态、旧账被顶掉就 `abandoned (superseded)`；重试 40 次用尽就 `abandoned (max-attempts)`；台账里已经没有这一单、连查 5 次仍未出现就 `abandoned (record-gone)`；台账修剪丢弃的欠回执行也补一条 `abandoned (record-gone)`（见下条「台账修剪时的记废补账」）。派活方**已读**不是 abandoned——账上照 `delivered` 收口。
-- **退避与上限**：`30s → 60s → 120s → 300s → 600s`，第 6 次起固定 600 秒；单条最多重试 40 次（`RECEIPT_BACKOFF_MS`、`RECEIPT_MAX_ATTEMPTS`）。退避把覆盖期拉到约 6 小时，同时把债务期的开销压到每 10 分钟一次读盘。重试走既有注入面的单槽定时器（`deps.setTimer`），摘除条件是**三类债全空**（回执 pending／deadline watch／台账上还没有终态的派单），任一类在场就续排——其中第三类就是下面的进度扫描。
+- **退避与上限**：`30s → 60s → 120s → 300s → 600s`，第 6 次起固定 600 秒；单条最多重试 40 次（`RECEIPT_BACKOFF_MS`、`RECEIPT_MAX_ATTEMPTS`）。退避把覆盖期拉到约 6 小时，同时把债务期的开销压到每 10 分钟一次读盘。重试走既有注入面的单槽定时器（`deps.setTimer`），摘除条件是回执账上没有 pending。
 - **保留期**：只清已关闭且超过 24 小时的账（`RECEIPT_RETENTION_MS`）；`pending` 一条都不按时间清——按时间清 pending 等于静默丢债。
 - **fail-open**：账读不出、写不进只记一行日志，不打断当场那次投递。账是可靠性补强，不能反过来变成新的失败点。
 - **台账修剪时的记废补账**：台账会话数超上限被修剪丢弃的欠回执行（没有 `notifiedAt`、有派活方、且非自派自），在修剪时补一条 `abandoned (record-gone)` 终态账（幂等键 `<sessionId>@<dispatchedAt>`），把「台账已删、回执账无条目」的悬空回执补掉。**边界**：回执账总量上限是 100 条（`RECEIPT_OUTBOX_MAX`），一次性批量修剪补写的条数超过上限时，超出部分连同被挤出的既有收口账一起按 `closedAt` 升序淘汰——那些台账行仍然是悬空态。配对不变量只对**能进回执账的那部分**欠回执行成立。
 
-#### 进度问询（progress-config.json）
 
-回执与 deadline 都只能看见「安静下来的会话」和「过了 dueAt 的会话」，看不见「在跑但不出活」。这一节是按固定节拍做的只读自查：纯整数与时间戳比较，全程无模型判断，**不问用户、不动台账业务字段**（`src/progress-inquiry.ts` 出判定，`src/core.ts` 的 `runProgressScan` 只做采集与投递）。
-
-- **节拍**：默认每 30 分钟一次（`scanMinutes`），挂在上文那个单槽定时器上——台账上一单都不欠时它整个摘掉，不另起第二个定时器。进程起来先扫一次。
-- **三类判定**（全部确定性比较，读的是台账、`receipt-outbox.json` 与宿主 `resolveAgent` 给的 `status`/`session.seq`）：
-  - **空闲且无终态**：`status === 'idle'`、台账行没有 `notifiedAt`、回执账没有这一单的已收口 receipt、状态账没有 `settledAt`，且空闲已过 `idleMinutes`。→ 向**被派会话自己**投一条探询（正文带标题、sessionId、闲置分钟数与第几次），同一会话两次探询至少隔 `inquiryCooldownMinutes`，总共最多 `inquiryMaxPerSession` 次。
-  - **在跑但无新事件**：`status` 非 idle、宿主给的 `session.seq` 与上一次观测相同、已过 `stallMinutes`。→ 只向**派单方**投一条标记，**不往被派会话里插话**；同一段停滞只报一次（seq 一变即可再报）。
-  - **不可判定**：宿主解析不出这个会话，或没给 `status`。→ 一条都不发，只留一行日志（对已销毁会话发探询是纯噪音，对其他会话插话又违反「在跑不打扰」）。
-- **分档汇总**：批 = 一个派单方（`dispatcherSessionId`；缺失或自派的台账行不进批）。批内未收口量 R 降到 N/2、N/4、N/8… 时给派单方**合并成一条**汇总（一次跨几档也只发一条），最多 `ceil(log2 N)` 条，同批两条汇总至少隔 `summaryCooldownMinutes`。冷却挡住时**不消费档位**——消费了却没发会永久丢一档。
-  - 汇总**只在未收口量真的下降时来**：老单只增不减的话 R 永不下降，这一路就不会响；老单的兜底靠上面两类判定。
-- **阈值文件**：与台账同目录的 `progress-config.json`（缺省 `<DSH_HOME>/bot/session-create/progress-config.json`）。它**不复用 `launch-options.json`**——那份文件的对外承诺是「未知字段、错类型都会让派单失败」，而一段后台扫描的阈值不该有权让派单失败。
-
-| 键 | 类型 | 默认 | 含义 |
-|----|------|------|------|
-| `scanMinutes` | 正整数 | `30` | 扫描节拍 |
-| `idleMinutes` | 正整数 | `30` | 空闲多久算「疑似漏回执」 |
-| `stallMinutes` | 正整数 | `60` | 在跑多久无新事件算「疑似卡住」 |
-| `inquiryCooldownMinutes` | 正整数 | `60` | 同一会话两次探询的最小间隔 |
-| `inquiryMaxPerSession` | 正整数 | `2` | 单会话自动探询总次数上限 |
-| `summaryCooldownMinutes` | 正整数 | `60` | 同批两条汇总的最小间隔 |
-| `summaryEnabled` | 布尔 | `true` | 分档汇总开关 |
-| `summaryListLimit` | 1–20 的整数 | `5` | 汇总正文最多列几条明细 |
-
-- **缺文件 = 全默认；缺字段 = 该字段默认**。未知键或错类型则**整份判无效并关掉进度问询**（日志一行，派单与回执照常）——它没有让派单失败的权力，也不允许半份配置生效。
-- **观测点落盘**：与台账同目录的 `progress-inquiry.json` 逐会话记 `lastSeq`／`lastSeqChangeAt`／探询次数／卡住标记／`settledAt`，逐批记基线 N／`maxN`／已发档位／汇总条数。原子写（`tmp` + `rename`）、内容没变就不写；空账不落盘。`settledAt` 是永久抑制戳：回执账 24 小时后会修剪掉已收口账，放弃收口的单又不写 `notifiedAt`，没有它就等于把早已结过账的会话每 24 小时重新问一遍。
-- **只读边界**：扫描不写台账业务字段、不读会话正文（读正文会写 `lastReadSeq`，把派单方「新事件计数」吃掉），也不发 `steer`——三条消息一律 `queue`。
-- **本卡不含界面**：插件详情页里改这几个阈值另开一卡，本卡的写域只到后端与配置文件。
-
-#### 残余五条
-
-1. **漏投是刻意的**：末条正文读不到、或正文里没有标记，一律不投；漏一条的代价是派活方多等一次 deadline。
-2. **插件自管提醒，派活方零负担**：deadline watch 由插件建、插件关，派活方不需要在会话里做任何事；`minimal` 预设有没有 schedule 工具都无所谓。
-3. **「压根没有终态标记」这一类不派回执**：outbox 只保证「产出过终态标记的那一单」必达；被重启掐断、末条正文没写标记的会话，账上不会凭空长出一条回执（要合成得另造一套判据，本版不做）。
-4. **提醒不是回执的保证**：提醒只解决「等太久」，回执由 outbox 保证；提醒到期而宿主长期不重启时，补投仍等下一次启动。
-5. **批量修剪的补账受回执账上限约束**：台账修剪丢弃的欠回执行会补 `record-gone` 终态账，但回执账总量上限是 100 条；一次补写超过上限时，超出部分随淘汰策略丢失，那些台账行仍没有回执账条目（详见「回执落盘与重启补投」一节末条）。
+1. **漏投是刻意的**：末条正文读不到、或正文里没有标记，一律不投；漏一条的代价是派活方多等一会儿。
+2. **「压根没有终态标记」这一类不派回执**：outbox 只保证「产出过终态标记的那一单」必达；被重启掐断、末条正文没写标记的会话，账上不会凭空长出一条回执（要合成得另造一套判据，本版不做）。
+3. **批量修剪的补账受回执账上限约束**：台账修剪丢弃的欠回执行会补 `record-gone` 终态账，但回执账总量上限是 100 条；一次补写超过上限时，超出部分随淘汰策略丢失，那些台账行仍没有回执账条目（详见「回执落盘与重启补投」一节末条）。
 
 ### 宿主启动自检（重启后自动接续）
 
@@ -337,7 +293,7 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 | `requires` 里有认不出的标签 | 报错（`requires-unknown`），不建会话 |
 | 宿主给不出预设的声明清单 | 报错，不建会话 |
 | `model` 不是 `provider/model` | 报错（`model-invalid`），不建会话 |
-| `launch-options.json` 写错（未知字段 / 类型错 / 非法值 / 非正 `deadlineMinutes`）或读不出来 | 报错（`config-invalid`），不建会话 |
+| `launch-options.json` 写错（未知字段 / 类型错 / 非法值）或读不出来 | 报错（`config-invalid`），不建会话 |
 | `team_mode: true` 但宿主没有 agent-team 能力，或设置失败 | 归档这个会话，整单报错，补写失败台账 |
 | 显式 `model` 钉死失败 | 不阻断投递：照常派单，回执带 `modelNote` 提示可能落回宿主默认 |
 | 未传 `model`、回读宿主默认失败 | 不阻断：照常派单，回执不带 `model` 字段（模型仍随宿主默认） |

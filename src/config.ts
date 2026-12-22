@@ -12,7 +12,6 @@ export type LaunchConfig = {
   permission: string
   preset: string
   team_mode: boolean
-  deadlineMinutes: number | ''
   // 位置默认值（表单里的「工作会话落点目录」「工作区」与「未分组」）：
   //   workDir 非空 → 派出去的工作会话统一落到这里（须是已存在的目录），优先于 workspace/folder；
   //   workspace 非空 → 用这个工作区（id 或精确路径），folder 忽略；
@@ -37,7 +36,6 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   permission: 'danger-full-access',
   preset: PRESET_DEFAULT_MARK,
   team_mode: false,
-  deadlineMinutes: '',
   workspace: '',
   folder: '',
   workDir: '',
@@ -98,7 +96,6 @@ function renderTemplate(config: LaunchConfig): string {
     permission: config.permission,
     preset: config.preset,
     team_mode: config.team_mode,
-    deadlineMinutes: config.deadlineMinutes,
     workspace: config.workspace,
     folder: config.folder,
     workDir: config.workDir,
@@ -113,7 +110,6 @@ function renderTemplate(config: LaunchConfig): string {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
 // workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 // workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
@@ -173,14 +169,6 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
     teamMode = value.team_mode
   }
 
-  let deadlineMinutes: number | '' = DEFAULT_LAUNCH_CONFIG.deadlineMinutes
-  if (value.deadlineMinutes !== undefined && value.deadlineMinutes !== '') {
-    if (typeof value.deadlineMinutes !== 'number' || !Number.isFinite(value.deadlineMinutes) || value.deadlineMinutes <= 0) {
-      throw invalid('launch-options.json: deadlineMinutes 必须是空串或正有限数')
-    }
-    deadlineMinutes = value.deadlineMinutes
-  }
-
   const workspaceValue = validateOptionalString(value.workspace, 'workspace')
   const folderValue = validateOptionalString(value.folder, 'folder')
   const workDirValue = validateOptionalString(value.workDir, 'workDir')
@@ -191,7 +179,6 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
     permission,
     preset,
     team_mode: teamMode,
-    deadlineMinutes,
     workspace: workspaceValue,
     folder: folderValue,
     workDir: workDirValue,
@@ -250,103 +237,4 @@ export function loadLaunchConfig(options: LoadOptions = {}): LaunchConfig {
   return validateLaunchConfig(parsed)
 }
 
-// ---------------------------------------------------------------------------
-// 进度问询阈值（独立文件 progress-config.json）
-// ---------------------------------------------------------------------------
-// 为什么不并进 launch-options.json：那份文件的对外承诺是本文件模板注释里那句「未知字段、错类型都会让派单失败」，
-// 而一段背景扫描的阈值不该具备让派单失败的能力；它的键集由 DEFAULT_LAUNCH_CONFIG 封闭（CONFIG_KEYS）、
-// 由 validateLaunchConfig 校验，扩字段会连带改面板快照与 `client/types.ts` 的可改字段契约（那个 UI 另卡）。
-// 所以阈值走独立文件：缺文件＝全默认；未知键或错类型＝整份判无效并关掉进度问询，**绝不抛**。
-// 口径来源：design.md D-2 与 planning-context.md「LEAD 裁定（2026-12-20 10:27）」第 1 条。
-export const PROGRESS_CONFIG_FILE = 'progress-config.json'
-
-export type ProgressConfig = {
-  scanMinutes: number
-  idleMinutes: number
-  stallMinutes: number
-  inquiryCooldownMinutes: number
-  inquiryMaxPerSession: number
-  summaryCooldownMinutes: number
-  summaryEnabled: boolean
-  summaryListLimit: number
-}
-
-// 默认值出处：planning-context.md「用户已确认的规则」（用户 2026-12-19 17:30 口径）——
-// 30 分钟节拍、空闲 30 分钟/在跑 60 分钟两条阈值、同会话探询冷却 60 分钟与最多 2 次、同批汇总冷却 60 分钟；
-// summaryListLimit=5 见 design.md「Data Model」表。
-export const DEFAULT_PROGRESS_CONFIG: ProgressConfig = {
-  scanMinutes: 30,
-  idleMinutes: 30,
-  stallMinutes: 60,
-  inquiryCooldownMinutes: 60,
-  inquiryMaxPerSession: 2,
-  summaryCooldownMinutes: 60,
-  summaryEnabled: true,
-  summaryListLimit: 5,
-}
-
-export const PROGRESS_CONFIG_KEYS = [
-  'scanMinutes',
-  'idleMinutes',
-  'stallMinutes',
-  'inquiryCooldownMinutes',
-  'inquiryMaxPerSession',
-  'summaryCooldownMinutes',
-  'summaryEnabled',
-  'summaryListLimit',
-] as const
-
-/** 加载结果：disabled 时 config 恒为默认值（调用方整条扫描旁路，只用 reason 记一行日志）。 */
-export type ProgressConfigLoad = { disabled: boolean; reason?: string; config: ProgressConfig }
-
-function positiveInteger(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
-}
-
-export function validateProgressConfig(value: unknown): ProgressConfigLoad {
-  const fallback: ProgressConfigLoad = { disabled: true, config: { ...DEFAULT_PROGRESS_CONFIG } }
-  if (!isPlainObject(value)) return { ...fallback, reason: 'progress-config.json: 顶层必须是对象' }
-  for (const key of Object.keys(value)) {
-    if (!(PROGRESS_CONFIG_KEYS as readonly string[]).includes(key)) {
-      return { ...fallback, reason: `progress-config.json: 未知字段 ${key}` }
-    }
-  }
-  const config: ProgressConfig = { ...DEFAULT_PROGRESS_CONFIG }
-  for (const key of PROGRESS_CONFIG_KEYS) {
-    if (value[key] === undefined) continue
-    if (key === 'summaryEnabled') {
-      if (typeof value[key] !== 'boolean') return { ...fallback, reason: 'progress-config.json: summaryEnabled 必须是布尔值' }
-      config.summaryEnabled = value[key] as boolean
-      continue
-    }
-    const parsed = positiveInteger(value[key])
-    if (parsed === undefined) return { ...fallback, reason: `progress-config.json: ${key} 必须是正整数` }
-    config[key] = parsed
-  }
-  if (config.summaryListLimit > 20) {
-    return { ...fallback, reason: 'progress-config.json: summaryListLimit 必须是 1–20 的整数' }
-  }
-  return { disabled: false, config }
-}
-
-/** 读阈值文件。缺文件／读不出来／空文件一律按全默认继续（fail-open：它管的是背景扫描，不是派单主链路）。 */
-export function loadProgressConfig(path: string, log?: (line: string) => void): ProgressConfigLoad {
-  const defaults: ProgressConfigLoad = { disabled: false, config: { ...DEFAULT_PROGRESS_CONFIG } }
-  let text: string
-  try {
-    text = readFileSync(path, 'utf8')
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code !== 'ENOENT') log?.(`progress-config.json 读不出来，进度问询按全默认继续: ${(error as Error).message}`)
-    return defaults
-  }
-  if (text.trim() === '') return defaults
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch (error) {
-    return { disabled: true, reason: `progress-config.json 不是合法 JSON: ${(error as Error).message}`, config: { ...DEFAULT_PROGRESS_CONFIG } }
-  }
-  return validateProgressConfig(parsed)
-}
 

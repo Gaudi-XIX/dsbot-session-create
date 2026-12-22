@@ -49,7 +49,7 @@ const CREATE_DESCRIPTION_BASE = [
   'The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.',
   'Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.',
   'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
-  'The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this.',
+
 ].join(' ')
 
 const DISPATCH_CHECKLIST = [
@@ -204,7 +204,7 @@ export function apply(ctx: HostCtx): void {
         model: { type: 'string', description: 'Model for the new Session, written `provider/model`. Omit it and the Session follows the host\'s global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made.' },
         effort: { type: 'string', description: 'Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session\'s own effort is passed through, unless `launch-options.json` has a non-empty `effort`.' },
         team_mode: { type: 'boolean', description: 'true = enable the host\'s agent-team mode for the new Session right after it is created, before the prompt. When omitted, `launch-options.json` decides; `false` unless that config sets `team_mode` true. Fails closed: if the host has no such capability the Session is archived and nothing is started.' },
-        deadlineMinutes: { type: 'number', description: 'Minutes for the plugin-owned deadline watch of this dispatch. Omit it and the local `launch-options.json` config or the ledger history decides; a watch only pings you once when the Session is still unclosed at the deadline.' },
+
         return_to: { type: 'string', description: 'Name, alias, or id of the Bot to receive the completion receipt (e.g. "设计" or "design"). If omitted, returns to the dispatching Session.' },
       },
       output,
@@ -235,9 +235,7 @@ export function apply(ctx: HostCtx): void {
           const modelNote = result.modelNote === undefined ? '' : `NOTE: ${result.modelNote}`
           // 选档依据必须回传：auto/default 下「落在哪档」不是调用方写的那样，得有一句话说清是谁定的。
           const presetNote = result.presetNote === undefined ? '' : `- ${result.presetNote}`
-          // 插件自管 deadline 兜底：watch 的建与查都由 core/notify 内部完成（显式参数 > 配置 > 台账样本），
-          // 派活方不再碰任何调度任务；这里只把如实结论转述出来。
-          const deadlineNote = result.deadlineNote === undefined ? '' : `NOTE: ${result.deadlineNote}`
+
           return [
             `Started a new Session in ${result.placement}.`,
             `- title: ${result.title}${renameNote}`,
@@ -250,7 +248,6 @@ export function apply(ctx: HostCtx): void {
             ...(returnToNote === '' ? [] : [returnToNote]),
             'The prompt is queued in the Session.',
             ledgerNote,
-            ...(deadlineNote === '' ? [] : [deadlineNote]),
           ].join('\n')
         } catch (error) {
           if (error instanceof SessionCreateError) return `Could not start the Session: ${error.message}`

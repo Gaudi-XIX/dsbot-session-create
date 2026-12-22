@@ -5,7 +5,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdir as mkdir3, readFile as readFile3, rename as rename3, writeFile as writeFile3 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { dirname as dirname5, join as join4 } from "node:path";
+import { dirname as dirname4, join as join4 } from "node:path";
 
 // src/core.ts
 import { randomUUID } from "node:crypto";
@@ -119,7 +119,7 @@ function invalidateSlot(slot, path) {
 
 // src/core.ts
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname4, join as join3 } from "node:path";
+import { dirname as dirname3, join as join3 } from "node:path";
 
 // src/outbox.ts
 import { mkdir, rename, writeFile } from "node:fs/promises";
@@ -133,9 +133,6 @@ var RECEIPT_RETENTION_MS = 86400000;
 var RECEIPT_OUTBOX_MAX = 100;
 function kindOf(entry) {
   return entry.kind ?? "receipt";
-}
-function deadlineIdOf(sessionId) {
-  return `${sessionId}@deadline`;
 }
 function receiptIdOf(sessionId, terminalKey) {
   return `${sessionId}@${terminalKey}`;
@@ -201,31 +198,6 @@ function enqueueEntry(entries, entry) {
     return [...entries, entry];
   return entries.map((item) => item.receiptId === entry.receiptId ? { ...item, attempts: item.attempts + 1, lastAttemptAt: item.lastAttemptAt ?? entry.createdAt } : item);
 }
-function enqueueDeadline(entries, entry) {
-  const receiptId = deadlineIdOf(entry.sessionId);
-  if (entries.some((item) => item.receiptId === receiptId))
-    return entries;
-  return [
-    ...entries,
-    {
-      ...entry,
-      headSeq: entry.headSeq ?? 0,
-      receiptId,
-      kind: "deadline"
-    }
-  ];
-}
-function closeDeadline(entries, sessionId, patch) {
-  const receiptId = deadlineIdOf(sessionId);
-  return entries.map((entry) => {
-    if (entry.receiptId !== receiptId || entry.kind !== "deadline" || entry.status !== "pending")
-      return entry;
-    return { ...entry, ...patch };
-  });
-}
-function pendingDeadlines(entries, sessionId) {
-  return pendingOf(entries, sessionId).filter((entry) => kindOf(entry) === "deadline" && entry.deadline !== undefined);
-}
 function closeEntry(entries, sessionId, patch, options = {}) {
   return entries.map((entry) => {
     if (entry.sessionId !== sessionId || entry.status !== "pending")
@@ -275,7 +247,6 @@ var DEFAULT_LAUNCH_CONFIG = {
   permission: "danger-full-access",
   preset: PRESET_DEFAULT_MARK,
   team_mode: false,
-  deadlineMinutes: "",
   workspace: "",
   folder: "",
   workDir: ""
@@ -315,7 +286,6 @@ function renderTemplate(config) {
     permission: config.permission,
     preset: config.preset,
     team_mode: config.team_mode,
-    deadlineMinutes: config.deadlineMinutes,
     workspace: config.workspace,
     folder: config.folder,
     workDir: config.workDir
@@ -330,7 +300,6 @@ function renderTemplate(config) {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// deadlineMinutes: 空串＝自动（按近期回执耗时估算）；正整数＝固定分钟数。
 // workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 // workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
@@ -385,13 +354,6 @@ function validateLaunchConfig(value) {
       throw invalid("launch-options.json: team_mode 必须是布尔值");
     teamMode = value.team_mode;
   }
-  let deadlineMinutes = DEFAULT_LAUNCH_CONFIG.deadlineMinutes;
-  if (value.deadlineMinutes !== undefined && value.deadlineMinutes !== "") {
-    if (typeof value.deadlineMinutes !== "number" || !Number.isFinite(value.deadlineMinutes) || value.deadlineMinutes <= 0) {
-      throw invalid("launch-options.json: deadlineMinutes 必须是空串或正有限数");
-    }
-    deadlineMinutes = value.deadlineMinutes;
-  }
   const workspaceValue = validateOptionalString(value.workspace, "workspace");
   const folderValue = validateOptionalString(value.folder, "folder");
   const workDirValue = validateOptionalString(value.workDir, "workDir");
@@ -401,7 +363,6 @@ function validateLaunchConfig(value) {
     permission,
     preset,
     team_mode: teamMode,
-    deadlineMinutes,
     workspace: workspaceValue,
     folder: folderValue,
     workDir: workDirValue
@@ -453,80 +414,6 @@ function loadLaunchConfig(options = {}) {
     throw invalid(`launch-options.json 不是合法 JSON: ${error.message}`);
   }
   return validateLaunchConfig(parsed);
-}
-var PROGRESS_CONFIG_FILE = "progress-config.json";
-var DEFAULT_PROGRESS_CONFIG = {
-  scanMinutes: 30,
-  idleMinutes: 30,
-  stallMinutes: 60,
-  inquiryCooldownMinutes: 60,
-  inquiryMaxPerSession: 2,
-  summaryCooldownMinutes: 60,
-  summaryEnabled: true,
-  summaryListLimit: 5
-};
-var PROGRESS_CONFIG_KEYS = [
-  "scanMinutes",
-  "idleMinutes",
-  "stallMinutes",
-  "inquiryCooldownMinutes",
-  "inquiryMaxPerSession",
-  "summaryCooldownMinutes",
-  "summaryEnabled",
-  "summaryListLimit"
-];
-function positiveInteger(value) {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : undefined;
-}
-function validateProgressConfig(value) {
-  const fallback = { disabled: true, config: { ...DEFAULT_PROGRESS_CONFIG } };
-  if (!isPlainObject(value))
-    return { ...fallback, reason: "progress-config.json: 顶层必须是对象" };
-  for (const key of Object.keys(value)) {
-    if (!PROGRESS_CONFIG_KEYS.includes(key)) {
-      return { ...fallback, reason: `progress-config.json: 未知字段 ${key}` };
-    }
-  }
-  const config = { ...DEFAULT_PROGRESS_CONFIG };
-  for (const key of PROGRESS_CONFIG_KEYS) {
-    if (value[key] === undefined)
-      continue;
-    if (key === "summaryEnabled") {
-      if (typeof value[key] !== "boolean")
-        return { ...fallback, reason: "progress-config.json: summaryEnabled 必须是布尔值" };
-      config.summaryEnabled = value[key];
-      continue;
-    }
-    const parsed = positiveInteger(value[key]);
-    if (parsed === undefined)
-      return { ...fallback, reason: `progress-config.json: ${key} 必须是正整数` };
-    config[key] = parsed;
-  }
-  if (config.summaryListLimit > 20) {
-    return { ...fallback, reason: "progress-config.json: summaryListLimit 必须是 1–20 的整数" };
-  }
-  return { disabled: false, config };
-}
-function loadProgressConfig(path, log) {
-  const defaults = { disabled: false, config: { ...DEFAULT_PROGRESS_CONFIG } };
-  let text;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (error) {
-    const code = error?.code;
-    if (code !== "ENOENT")
-      log?.(`progress-config.json 读不出来，进度问询按全默认继续: ${error.message}`);
-    return defaults;
-  }
-  if (text.trim() === "")
-    return defaults;
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    return { disabled: true, reason: `progress-config.json 不是合法 JSON: ${error.message}`, config: { ...DEFAULT_PROGRESS_CONFIG } };
-  }
-  return validateProgressConfig(parsed);
 }
 
 // src/preset-surface.ts
@@ -703,439 +590,6 @@ function declaredNamesOf(doc) {
   return (doc.plugins ?? []).map((plugin) => plugin.name ?? plugin.id ?? "").filter((name) => name !== "");
 }
 
-// src/progress-inquiry.ts
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname as dirname3 } from "node:path";
-var PROGRESS_STATE_FILE = "progress-inquiry.json";
-var PROGRESS_STATE_VERSION = 1;
-var PROGRESS_MAX_SESSIONS = 500;
-var MINUTE_MS = 60000;
-function emptyProgressState() {
-  return { version: PROGRESS_STATE_VERSION, sessions: {}, batches: {} };
-}
-var nodeProgressStateIo = {
-  readText: (path) => {
-    try {
-      return readFileSync2(path, "utf8");
-    } catch (error) {
-      if (error?.code === "ENOENT")
-        return;
-      throw error;
-    }
-  },
-  writeText: (path, text) => {
-    mkdirSync2(dirname3(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync2(tmp, text, "utf8");
-    renameSync(tmp, path);
-  }
-};
-function finiteNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-function normalizeProgressState(parsed) {
-  const state = emptyProgressState();
-  if (typeof parsed !== "object" || parsed === null)
-    return state;
-  const raw = parsed;
-  if (typeof raw.sessions === "object" && raw.sessions !== null && !Array.isArray(raw.sessions)) {
-    for (const [sessionId, value] of Object.entries(raw.sessions)) {
-      if (sessionId === "" || typeof value !== "object" || value === null || Array.isArray(value))
-        continue;
-      const entry = value;
-      const firstSeenAt = finiteNumber(entry.firstSeenAt);
-      const session = { firstSeenAt: firstSeenAt ?? 0 };
-      const lastSeq = finiteNumber(entry.lastSeq);
-      if (lastSeq !== undefined)
-        session.lastSeq = lastSeq;
-      const lastSeqChangeAt = finiteNumber(entry.lastSeqChangeAt);
-      if (lastSeqChangeAt !== undefined)
-        session.lastSeqChangeAt = lastSeqChangeAt;
-      const inquiryCount = finiteNumber(entry.inquiryCount);
-      if (inquiryCount !== undefined)
-        session.inquiryCount = inquiryCount;
-      const lastInquiryAt = finiteNumber(entry.lastInquiryAt);
-      if (lastInquiryAt !== undefined)
-        session.lastInquiryAt = lastInquiryAt;
-      const stuckNotifiedAt = finiteNumber(entry.stuckNotifiedAt);
-      if (stuckNotifiedAt !== undefined)
-        session.stuckNotifiedAt = stuckNotifiedAt;
-      const settledAt = finiteNumber(entry.settledAt);
-      if (settledAt !== undefined)
-        session.settledAt = settledAt;
-      state.sessions[sessionId] = session;
-    }
-  }
-  if (typeof raw.batches === "object" && raw.batches !== null && !Array.isArray(raw.batches)) {
-    for (const [key, value] of Object.entries(raw.batches)) {
-      if (key === "" || typeof value !== "object" || value === null || Array.isArray(value))
-        continue;
-      const entry = value;
-      const baselineN = finiteNumber(entry.baselineN);
-      const maxN = finiteNumber(entry.maxN);
-      const baselineAt = finiteNumber(entry.baselineAt);
-      if (baselineN === undefined || maxN === undefined || baselineAt === undefined)
-        continue;
-      const tiersSent = Array.isArray(entry.tiersSent) ? entry.tiersSent.map((item) => finiteNumber(item)).filter((item) => item !== undefined) : [];
-      const batch = {
-        baselineN,
-        maxN,
-        baselineAt,
-        tiersSent,
-        summaryCount: finiteNumber(entry.summaryCount) ?? 0
-      };
-      const lastSummaryAt = finiteNumber(entry.lastSummaryAt);
-      if (lastSummaryAt !== undefined)
-        batch.lastSummaryAt = lastSummaryAt;
-      state.batches[key] = batch;
-    }
-  }
-  return state;
-}
-function readProgressState(path, options = {}) {
-  const io = options.io ?? nodeProgressStateIo;
-  let text;
-  try {
-    text = io.readText(path);
-  } catch (error) {
-    options.log?.(`the progress state file could not be read, so this scan starts from an empty state (${error.message}).`);
-    return emptyProgressState();
-  }
-  if (text === undefined || text.trim() === "")
-    return emptyProgressState();
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    options.log?.(`the progress state file is not valid JSON, so this scan starts from an empty state (${error.message}).`);
-    return emptyProgressState();
-  }
-  return normalizeProgressState(parsed);
-}
-function sortedProgressState(state) {
-  const sessions = {};
-  for (const sessionId of Object.keys(state.sessions).sort())
-    sessions[sessionId] = state.sessions[sessionId];
-  const batches = {};
-  for (const key of Object.keys(state.batches).sort())
-    batches[key] = state.batches[key];
-  return { version: state.version, sessions, batches };
-}
-function serializeProgressState(state) {
-  return `${JSON.stringify(sortedProgressState(state), null, 2)}
-`;
-}
-function writeProgressState(path, state, options = {}) {
-  const io = options.io ?? nodeProgressStateIo;
-  if (Object.keys(state.sessions).length === 0 && Object.keys(state.batches).length === 0)
-    return false;
-  const text = serializeProgressState(state);
-  let current;
-  try {
-    current = io.readText(path);
-  } catch {
-    current = undefined;
-  }
-  if (current === text)
-    return false;
-  try {
-    io.writeText(path, text);
-    return true;
-  } catch (error) {
-    options.log?.(`the progress state file could not be written (${error.message}).`);
-    return false;
-  }
-}
-function pruneProgressState(state, options) {
-  const live = new Set(options.liveSessionIds);
-  const sessions = {};
-  for (const [sessionId, entry] of Object.entries(state.sessions)) {
-    if (!live.has(sessionId) && typeof entry.settledAt === "number")
-      continue;
-    sessions[sessionId] = entry;
-  }
-  const ids = Object.keys(sessions);
-  if (ids.length > PROGRESS_MAX_SESSIONS) {
-    const oldest = ids.sort((a, b) => sessions[a].firstSeenAt - sessions[b].firstSeenAt || a.localeCompare(b)).slice(0, ids.length - PROGRESS_MAX_SESSIONS);
-    for (const sessionId of oldest)
-      delete sessions[sessionId];
-  }
-  const batches = {};
-  for (const [key, entry] of Object.entries(state.batches)) {
-    if ((options.remainingByBatch[key] ?? 0) === 0)
-      continue;
-    batches[key] = entry;
-  }
-  return { version: state.version, sessions, batches };
-}
-function tierThresholds(n) {
-  const size = Math.floor(n);
-  if (!Number.isFinite(size) || size < 1)
-    return [];
-  const thresholds = [];
-  for (let k = 1;; k += 1) {
-    const threshold = Math.floor(size / 2 ** k);
-    if (threshold < 1)
-      return thresholds;
-    thresholds.push(threshold);
-  }
-}
-function tierCap(n) {
-  const size = Math.floor(n);
-  if (!Number.isFinite(size) || size < 1)
-    return 0;
-  return Math.ceil(Math.log2(size));
-}
-function receiptClosedFor(sessionId, receipts) {
-  return receipts.some((entry) => entry.sessionId === sessionId && (entry.kind ?? "receipt") === "receipt" && entry.status !== "pending");
-}
-function hasTerminal(record, receipts, session) {
-  if (typeof record.notifiedAt === "number" && Number.isFinite(record.notifiedAt))
-    return true;
-  if (receiptClosedFor(record.sessionId, receipts))
-    return true;
-  return typeof session?.settledAt === "number";
-}
-function idleSinceOf(record, session) {
-  const dispatchedAt = Number.isFinite(record.dispatchedAt) ? record.dispatchedAt : 0;
-  const changedAt = finiteNumber(session?.lastSeqChangeAt) ?? dispatchedAt;
-  return Math.max(dispatchedAt, changedAt);
-}
-function judgeSession(input) {
-  const { now, config, record, probe, session, receipts } = input;
-  if (hasTerminal(record, receipts, session))
-    return { kind: "settled" };
-  if (!probe.ok)
-    return { kind: "undecidable", reason: probe.reason ?? "the harness would not resolve this Session" };
-  const status = typeof probe.status === "string" && probe.status !== "" ? probe.status : undefined;
-  if (status === undefined)
-    return { kind: "undecidable", reason: "the harness reports no status for this Session" };
-  const idleFor = now - idleSinceOf(record, session);
-  if (status === "idle") {
-    if (idleFor < config.idleMinutes * MINUTE_MS)
-      return { kind: "quiet", reason: "idle-not-due" };
-    const attempt = session?.inquiryCount ?? 0;
-    if (attempt >= config.inquiryMaxPerSession)
-      return { kind: "quiet", reason: "inquiry-capped" };
-    const lastInquiryAt = finiteNumber(session?.lastInquiryAt);
-    if (lastInquiryAt !== undefined && now - lastInquiryAt < config.inquiryCooldownMinutes * MINUTE_MS) {
-      return { kind: "quiet", reason: "inquiry-cooldown" };
-    }
-    return { kind: "inquiry", idleMinutes: Math.floor(idleFor / MINUTE_MS), attempt: attempt + 1 };
-  }
-  const seq = finiteNumber(probe.seq);
-  if (seq === undefined || session === undefined)
-    return { kind: "quiet", reason: "no-seq-baseline" };
-  if (session.lastSeq !== seq)
-    return { kind: "quiet", reason: "no-seq-baseline" };
-  const changedAt = finiteNumber(session.lastSeqChangeAt);
-  if (changedAt === undefined)
-    return { kind: "quiet", reason: "no-seq-baseline" };
-  const stillFor = now - changedAt;
-  if (stillFor < config.stallMinutes * MINUTE_MS)
-    return { kind: "quiet", reason: "stall-not-due" };
-  if (typeof session.stuckNotifiedAt === "number")
-    return { kind: "quiet", reason: "stall-reported" };
-  return { kind: "stalled", stillMinutes: Math.floor(stillFor / MINUTE_MS), seq };
-}
-function batchKeyOf(record) {
-  const key = typeof record.dispatcherSessionId === "string" ? record.dispatcherSessionId : "";
-  if (key === "" || key === record.sessionId)
-    return "";
-  return key;
-}
-function titleOf(record) {
-  const title = typeof record.title === "string" ? record.title.trim() : "";
-  return title === "" ? "(untitled)" : title;
-}
-function cloneProgressState(state) {
-  return JSON.parse(JSON.stringify(state));
-}
-function planScan(input) {
-  const { now, config, rows, receipts, probes, dispatchers } = input;
-  const state = cloneProgressState(input.state);
-  const sends = [];
-  let settled = 0;
-  let undecidable = 0;
-  const candidates = [];
-  for (const row of rows) {
-    const session = state.sessions[row.sessionId];
-    if (hasTerminal(row, receipts, session)) {
-      settled += 1;
-      if (receiptClosedFor(row.sessionId, receipts)) {
-        const entry = session ?? { firstSeenAt: now };
-        state.sessions[row.sessionId] = entry;
-        if (typeof entry.settledAt !== "number")
-          entry.settledAt = now;
-      }
-      continue;
-    }
-    candidates.push(row);
-  }
-  for (const row of candidates) {
-    const existing = state.sessions[row.sessionId];
-    const session = existing ?? { firstSeenAt: now };
-    state.sessions[row.sessionId] = session;
-    const probe = probes[row.sessionId] ?? { ok: false, reason: "this Session was not probed in this scan" };
-    const verdict = judgeSession({ now, config, record: row, probe, session, receipts });
-    if (probe.ok) {
-      const seq = finiteNumber(probe.seq);
-      if (seq !== undefined) {
-        if (session.lastSeq !== seq) {
-          session.lastSeq = seq;
-          session.lastSeqChangeAt = now;
-          delete session.stuckNotifiedAt;
-        } else if (session.lastSeqChangeAt === undefined) {
-          session.lastSeqChangeAt = now;
-        }
-      }
-    }
-    if (verdict.kind === "undecidable") {
-      undecidable += 1;
-      continue;
-    }
-    if (verdict.kind === "inquiry") {
-      sends.push({
-        to: row.sessionId,
-        kind: "inquiry",
-        text: inquiryText({
-          title: titleOf(row),
-          sessionId: row.sessionId,
-          idleMinutes: verdict.idleMinutes,
-          thresholdMinutes: config.idleMinutes,
-          attempt: verdict.attempt,
-          max: config.inquiryMaxPerSession
-        }),
-        requestId: `progress-inquiry:${row.sessionId}:${verdict.attempt}`
-      });
-      session.inquiryCount = verdict.attempt;
-      session.lastInquiryAt = now;
-      continue;
-    }
-    if (verdict.kind === "stalled") {
-      const batchKey = batchKeyOf(row);
-      const target = batchKey === "" ? "" : dispatchers[batchKey] ?? "";
-      if (target === "" || target === row.sessionId)
-        continue;
-      sends.push({
-        to: target,
-        kind: "stall",
-        text: stallText({
-          title: titleOf(row),
-          sessionId: row.sessionId,
-          seq: verdict.seq,
-          stillMinutes: verdict.stillMinutes,
-          thresholdMinutes: config.stallMinutes
-        }),
-        requestId: `progress-stall:${row.sessionId}:${verdict.seq}`
-      });
-      session.stuckNotifiedAt = now;
-    }
-  }
-  const byBatch = new Map;
-  for (const row of candidates) {
-    const key = batchKeyOf(row);
-    if (key === "")
-      continue;
-    const list = byBatch.get(key) ?? [];
-    list.push(row);
-    byBatch.set(key, list);
-  }
-  const remainingByBatch = {};
-  for (const [key, list] of byBatch)
-    remainingByBatch[key] = list.length;
-  for (const key of new Set([...Object.keys(state.batches), ...byBatch.keys()])) {
-    const batch = state.batches[key];
-    const count = remainingByBatch[key] ?? 0;
-    if (batch === undefined) {
-      if (count === 0)
-        continue;
-      state.batches[key] = { baselineN: count, maxN: count, baselineAt: now, tiersSent: [], summaryCount: 0 };
-      continue;
-    }
-    if (count === 0) {
-      delete state.batches[key];
-      continue;
-    }
-    if (count > batch.baselineN) {
-      batch.baselineN = count;
-      batch.maxN = Math.max(batch.maxN, count);
-      batch.baselineAt = now;
-      batch.tiersSent = [];
-      continue;
-    }
-    if (!config.summaryEnabled)
-      continue;
-    const thresholds = tierThresholds(batch.baselineN);
-    const crossed = [];
-    for (let k = 1;k <= thresholds.length; k += 1) {
-      if (count <= thresholds[k - 1] && !batch.tiersSent.includes(k))
-        crossed.push(k);
-    }
-    if (crossed.length === 0)
-      continue;
-    if (batch.summaryCount >= tierCap(batch.maxN))
-      continue;
-    const lastSummaryAt = finiteNumber(batch.lastSummaryAt);
-    if (lastSummaryAt !== undefined && now - lastSummaryAt < config.summaryCooldownMinutes * MINUTE_MS)
-      continue;
-    const target = dispatchers[key] ?? "";
-    if (target === "")
-      continue;
-    const items = (byBatch.get(key) ?? []).slice(0, config.summaryListLimit);
-    const count0 = batch.summaryCount + 1;
-    sends.push({
-      to: target,
-      kind: "summary",
-      text: summaryText({
-        remaining: count,
-        baselineN: batch.baselineN,
-        tiers: crossed,
-        count: count0,
-        cap: tierCap(batch.maxN),
-        items: items.map((item) => ({ title: titleOf(item), sessionId: item.sessionId })),
-        listLimit: config.summaryListLimit
-      }),
-      requestId: `progress-summary:${key}:${count0}`
-    });
-    batch.tiersSent = [...batch.tiersSent, ...crossed].sort((a, b) => a - b);
-    batch.summaryCount = count0;
-    batch.lastSummaryAt = now;
-  }
-  const nextState = pruneProgressState(state, {
-    liveSessionIds: rows.map((row) => row.sessionId),
-    remainingByBatch
-  });
-  return { sends, nextState, candidates: candidates.length, settled, undecidable };
-}
-function hasUnsettled(input) {
-  return input.rows.some((row) => !hasTerminal(row, input.receipts, input.state.sessions[row.sessionId]));
-}
-function inquiryText(input) {
-  return [
-    `[进度问询 · ${input.title}] session ${input.sessionId} · 已闲置 ${input.idleMinutes} 分钟（阈值 ${input.thresholdMinutes}）· 第 ${input.attempt}/${input.max} 次`,
-    "台账上这一单还没有终态：做完了请在最终答复末尾写 [DISPATCH DONE]；卡住了回一条说明卡在哪一步。"
-  ].join(`
-`);
-}
-function stallText(input) {
-  return [
-    `[疑似卡住 · ${input.title}] session ${input.sessionId} · 在跑，但 seq=${input.seq} 已连续 ${input.stillMinutes} 分钟没有新事件（阈值 ${input.thresholdMinutes}）`,
-    "这一条只做标记、不插话：用 read_session_transcript 看它停在哪；要收口就续投或重派。"
-  ].join(`
-`);
-}
-function summaryText(input) {
-  const lines = input.items.map((item) => `- ${item.title} · session ${item.sessionId}`);
-  const more = input.remaining > input.items.length ? `- …另有 ${input.remaining - input.items.length} 单未列（上限 ${input.listLimit}）` : "";
-  return [
-    `[未收口汇总] 剩余 ${input.remaining}/${input.baselineN} 单没有终态 · 本次跨过档位 ${input.tiers.join(",")} · 第 ${input.count}/${input.cap} 条`,
-    ...lines,
-    ...more === "" ? [] : [more]
-  ].join(`
-`);
-}
-
 // src/core.ts
 var PROMPT_TIMEOUT_MS = 30000;
 var HISTORY_TIMEOUT_MS = 20000;
@@ -1269,15 +723,6 @@ function resolveDefaultPermission(ctx, options) {
   options.permission = FULL_PERMISSION;
   return 'the `permission` option was omitted, so the Session was opened at "' + FULL_PERMISSION + '" (a permission preset is chosen only when `permission` is given).';
 }
-function normalizeDeadlineMinutes(value) {
-  if (value === undefined || value === "")
-    return;
-  const minutes = typeof value === "number" ? value : Number(value.trim());
-  if (!Number.isFinite(minutes) || minutes <= 0) {
-    throw new SessionCreateError("config-invalid", `deadlineMinutes must be a positive finite number; got ${String(value)}`);
-  }
-  return minutes;
-}
 function normalizeTeamMode(value) {
   if (value === undefined || value === "")
     return;
@@ -1314,7 +759,6 @@ function readOptions(args) {
   const model = args?.model?.trim() || undefined;
   const effort = args?.effort?.trim() || undefined;
   const teamMode = normalizeTeamMode(args?.team_mode);
-  const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes);
   const permission = args?.permission?.trim() || undefined;
   const requires = normalizeRequires(args?.requires);
   return {
@@ -1323,8 +767,7 @@ function readOptions(args) {
     ...model === undefined ? {} : { model },
     ...permission === undefined ? {} : { permission },
     ...effort === undefined ? {} : { effort },
-    ...teamMode === undefined ? {} : { team_mode: teamMode },
-    ...deadlineMinutes === undefined ? {} : { deadlineMinutes }
+    ...teamMode === undefined ? {} : { team_mode: teamMode }
   };
 }
 function mergeLaunchConfig(options, config) {
@@ -1344,9 +787,6 @@ function mergeLaunchConfig(options, config) {
   }
   if (options.team_mode === undefined && config.team_mode)
     options.team_mode = true;
-  if (options.deadlineMinutes === undefined && config.deadlineMinutes !== "") {
-    options.deadlineMinutes = config.deadlineMinutes;
-  }
   if (options.workspace === undefined && options.folder === undefined) {
     if (config.workDir !== "")
       options.folder = config.workDir;
@@ -1771,8 +1211,7 @@ async function createSessionIn(ctx, args, opts = {}) {
     ...approvalPolicy === undefined ? {} : { approvalPolicy },
     ...model === undefined ? {} : { model },
     ...options.effort === undefined ? {} : { effort: options.effort },
-    ...options.team_mode === undefined ? {} : { team_mode: options.team_mode },
-    ...options.deadlineMinutes === undefined ? {} : { deadlineMinutes: options.deadlineMinutes }
+    ...options.team_mode === undefined ? {} : { team_mode: options.team_mode }
   };
   try {
     await controller.prompt?.({
@@ -1803,52 +1242,12 @@ async function createSessionIn(ctx, args, opts = {}) {
       ...applied.model === undefined ? {} : { model: applied.model },
       ...applied.effort === undefined ? {} : { effort: applied.effort },
       ...applied.team_mode === undefined ? {} : { team_mode: applied.team_mode },
-      ...applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes },
       ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
       ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
       ...returnToBot === undefined ? {} : { returnTo: returnToBot }
     });
   } catch (error) {
     ledgerError = error instanceof Error ? error.message : String(error);
-  }
-  let deadlineNote;
-  const outboxDisabled = ((opts.env ?? process.env).DSH_SESSION_CREATE_OUTBOX_DISABLE ?? "").trim() === "1";
-  if (ledgerError === undefined && !outboxDisabled) {
-    let minutes = options.deadlineMinutes;
-    if (minutes === undefined) {
-      try {
-        const seconds = suggestDeadlineSeconds(await readLedger(ledgerPath));
-        if (seconds !== undefined)
-          minutes = seconds / 60;
-      } catch {}
-    }
-    if (minutes === undefined) {
-      deadlineNote = "no deadline watch was armed: fewer than 5 completed dispatches are on the ledger, so no duration can be suggested yet.";
-    } else {
-      const dispatchedAt = Date.now();
-      const dueAt = dispatchedAt + minutes * 60000;
-      try {
-        await mutateOutbox(defaultOutboxPath(opts.env ?? process.env, opts.home ?? homedir2(), ledgerPath), (entries) => enqueueDeadline(entries, {
-          sessionId,
-          dispatcherSessionId: targetDispatcherSessionId,
-          ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
-          ...returnToBot === undefined ? {} : { returnTo: returnToBot },
-          mark: "",
-          endTime: dueAt,
-          status: "pending",
-          attempts: 0,
-          createdAt: dispatchedAt,
-          deadline: { dueAt, intervalMs: 60000 }
-        }), dispatchedAt);
-        deadlineNote = `an internal deadline watch was armed for this dispatch (${Math.round(minutes)} minutes): the plugin checks quietly, and if the Session is still unclosed at the deadline it asks you once to step in.`;
-      } catch (error) {
-        deadlineNote = `no deadline watch was armed: the receipt outbox could not record it (${error instanceof Error ? error.message : String(error)}).`;
-      }
-    }
-  } else if (ledgerError !== undefined) {
-    deadlineNote = "no deadline watch was armed: the dispatch ledger could not be written, so there is nothing to watch.";
-  } else {
-    deadlineNote = "no deadline watch was armed: the receipt outbox is disabled by DSH_SESSION_CREATE_OUTBOX_DISABLE=1.";
   }
   return {
     sessionId,
@@ -1861,7 +1260,6 @@ async function createSessionIn(ctx, args, opts = {}) {
     ...permissionNote === undefined ? {} : { permissionNote },
     ...modelNote === undefined ? {} : { modelNote },
     ...ledgerError === undefined ? {} : { ledgerError },
-    ...deadlineNote === undefined ? {} : { deadlineNote },
     ...returnToBot === undefined ? {} : { returnTo: returnToBot },
     ...returnToSessionId === undefined ? {} : { returnToSessionId }
   };
@@ -1917,9 +1315,6 @@ async function readBotState(path) {
   } catch {
     return;
   }
-}
-async function loadBotState(opts) {
-  return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
 }
 function botLabelOf(botId, botName) {
   if (botName !== undefined && botName !== "")
@@ -2123,7 +1518,7 @@ async function runLedgerMaintenance(ledgerPath) {
 }
 async function appendDispatch(ledgerPath, record) {
   await withLedgerLock(ledgerPath, async () => {
-    await mkdir2(dirname4(ledgerPath), { recursive: true });
+    await mkdir2(dirname3(ledgerPath), { recursive: true });
     const line = `${JSON.stringify(record)}
 `;
     const value = peekSlot(LEDGER_SLOT, ledgerPath);
@@ -2192,7 +1587,7 @@ async function trimLedgerLocked(ledgerPath, options = {}) {
   const text = keptRecords.map((record) => JSON.stringify(record)).join(`
 `) + `
 `;
-  await mkdir2(dirname4(ledgerPath), { recursive: true });
+  await mkdir2(dirname3(ledgerPath), { recursive: true });
   const tmp = ledgerPath + "." + process.pid + ".tmp";
   await writeFile2(tmp, text, "utf8");
   await rename2(tmp, ledgerPath);
@@ -2532,27 +1927,6 @@ async function lastAssistantText(controller, sessionId, seq) {
   const reply = await lastAssistantReply(controller, sessionId, seq);
   return "error" in reply ? reply : { text: reply.text };
 }
-function deadlineSamples(records) {
-  const minutes = [];
-  for (const record of records) {
-    const from = Number(record.dispatchedAt);
-    const to = Number(record.notifiedAt);
-    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from)
-      continue;
-    minutes.push((to - from) / 60000);
-  }
-  return minutes;
-}
-function suggestDeadlineSeconds(records, window = 30) {
-  const sample = deadlineSamples(records).slice(-window);
-  if (sample.length < 5)
-    return;
-  const sorted = [...sample].sort((a, b) => a - b);
-  const pos = 0.95 * (sorted.length - 1);
-  const lo = Math.floor(pos);
-  const p95 = sorted[lo] + (pos - lo) * ((sorted[lo + 1] ?? sorted[lo]) - sorted[lo]);
-  return Math.ceil(p95 * 1.2) * 60;
-}
 function dispatcherSessionOf(exec) {
   const id = exec?.agent?.session?.id;
   return typeof id === "string" && id !== "" ? id : undefined;
@@ -2576,7 +1950,6 @@ var ENDING_SENTENCES = {
   "max-tokens": "the turn ran out of context (max-tokens)",
   [ENDING_UNKNOWN]: "the host reported no reason at all"
 };
-var ORPHAN_WATCH_MAX_CHECKS = 5;
 function receiptText(record, sessionId, endTime, mark, turn, reason, conclusion, ending) {
   const title = typeof record?.title === "string" && record.title !== "" ? record.title : "(untitled)";
   const last = `turn ${turn === undefined ? "?" : turn}${reason === undefined ? "" : `, reason: ${reason}`}`;
@@ -2635,16 +2008,7 @@ function createDispatchNotifier(deps = {}) {
   const outboxOff = ((deps.env ?? process.env)[RECEIPT_OUTBOX_DISABLE_ENV] ?? "").trim() === "1";
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS;
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS;
-  const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60000);
   const botStateOpts = { botStatePath: deps.botStatePath, env: deps.env, home: deps.home };
-  const progressConfigPath = deps.progressConfigPath ?? join3(dirname4(ledgerPath), PROGRESS_CONFIG_FILE);
-  const progressStatePath = deps.progressStatePath ?? join3(dirname4(ledgerPath), PROGRESS_STATE_FILE);
-  const progressLoad = loadProgressConfig(progressConfigPath, log);
-  const progressOff = progressLoad.disabled;
-  if (progressOff)
-    log(`the progress scan is off: ${progressLoad.reason}`);
-  const progressConfig = progressLoad.config;
-  let nextScanAt = now();
   const pending = new Map;
   const notified = new Set;
   const endingSent = new Set;
@@ -2705,7 +2069,6 @@ function createDispatchNotifier(deps = {}) {
     }, Math.max(1, delay));
   }
   async function armFromOutbox(readEntries) {
-    await progressTick();
     let entries;
     if (readEntries !== undefined) {
       entries = readEntries;
@@ -2718,105 +2081,17 @@ function createDispatchNotifier(deps = {}) {
       }
     }
     const owed = pendingOf(entries);
-    const deadlines = pendingDeadlines(entries);
-    const progressDebt = progressOff ? false : await hasUnsettledDispatches(entries);
-    if (owed.length === 0 && deadlines.length === 0 && !progressDebt) {
+    if (owed.length === 0) {
       disarmRetry();
       return;
     }
     let next = Number.POSITIVE_INFINITY;
-    if (progressDebt)
-      next = Math.min(next, Math.max(1, nextScanAt - now()));
     const receipts = owed.filter((entry) => kindOf(entry) === "receipt");
     if (receipts.length > 0) {
       const attempts = receipts.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0);
       next = Math.min(next, retryDelayOf(attempts, backoff));
     }
-    if (deadlines.length > 0) {
-      const soonestDue = deadlines.reduce((min, entry) => Math.min(min, entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY);
-      next = Math.min(next, Math.max(1, soonestDue - now()), deadlineCheckMs);
-    }
     armRetry(next);
-  }
-  async function hasUnsettledDispatches(receipts) {
-    try {
-      const rows = await readLedger(ledgerPath);
-      return hasUnsettled({ rows, receipts, state: readProgressState(progressStatePath, { log }) });
-    } catch (error) {
-      log(`the dispatch ledger could not be read, so the progress scan was not scheduled this round (${reasonOf(error)}).`);
-      return false;
-    }
-  }
-  async function progressTick() {
-    if (progressOff)
-      return;
-    if (now() < nextScanAt)
-      return;
-    nextScanAt = now() + progressConfig.scanMinutes * 60000;
-    try {
-      await runProgressScan();
-    } catch (error) {
-      log(`the progress scan failed (${reasonOf(error)}).`);
-    }
-  }
-  async function runProgressScan() {
-    let rows;
-    try {
-      rows = await readLedger(ledgerPath);
-    } catch (error) {
-      log(`the progress scan skipped this round: the dispatch ledger could not be read (${reasonOf(error)}).`);
-      return;
-    }
-    let receipts;
-    try {
-      receipts = await readOutbox(outboxPath);
-    } catch (error) {
-      log(`the progress scan skipped this round: the receipt outbox could not be read (${reasonOf(error)}).`);
-      return;
-    }
-    const state = readProgressState(progressStatePath, { log });
-    const controller = deps.controllerOf?.();
-    const probes = {};
-    for (const row of rows) {
-      if (probes[row.sessionId] !== undefined)
-        continue;
-      if (typeof controller?.resolveAgent !== "function") {
-        probes[row.sessionId] = { ok: false, reason: "this harness has no sessionController.resolveAgent" };
-        continue;
-      }
-      const resolved = await resolveQuietly(controller, row.sessionId);
-      if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
-        probes[row.sessionId] = { ok: false, reason: "the harness would not resolve this Session" };
-        continue;
-      }
-      const status = typeof resolved.agent.status === "string" ? resolved.agent.status : undefined;
-      const rawSeq = Number(resolved.agent.session?.seq);
-      const seq = Number.isFinite(rawSeq) ? rawSeq : undefined;
-      probes[row.sessionId] = { ok: true, ...status === undefined ? {} : { status }, ...seq === undefined ? {} : { seq } };
-    }
-    const dispatchers = {};
-    const botState = await loadBotState(botStateOpts);
-    for (const row of rows) {
-      const key = batchKeyOf(row);
-      if (key === "" || dispatchers[key] !== undefined)
-        continue;
-      const target = await resolveDispatcherTarget(row, { ...botStateOpts, botState });
-      dispatchers[key] = target.sessionId;
-    }
-    const plan = planScan({ now: now(), config: progressConfig, state, rows, receipts, probes, dispatchers });
-    let sent = 0;
-    for (const send of plan.sends) {
-      if (typeof controller?.prompt !== "function")
-        break;
-      try {
-        await controller.prompt({ requestId: send.requestId, sessionId: send.to, mode: "queue", content: [{ type: "text", text: send.text }] }, AbortSignal.timeout(NOTIFY_TIMEOUT_MS));
-        sent += 1;
-      } catch (error) {
-        log(`the progress ${send.kind} for ${send.to} did not go through (${reasonOf(error)}).`);
-      }
-    }
-    writeProgressState(progressStatePath, plan.nextState, { log });
-    log(`progress scan: ${plan.candidates} candidate(s), ${plan.settled} settled, ${plan.undecidable} undecidable, ${sent} message(s) sent.`);
   }
   async function lookupRecord(sessionId) {
     try {
@@ -3046,139 +2321,6 @@ function createDispatchNotifier(deps = {}) {
       endingSent.add(receiptId);
     return "delivered";
   }
-  async function closeWatch(sessionId, patch = { status: "delivered", closedAt: now() }) {
-    try {
-      await mutateOutbox(outboxPath, (entries) => closeDeadline(entries, sessionId, patch), now());
-    } catch (error) {
-      log(`the deadline watch for ${sessionId} could not be closed on the receipt outbox (${reasonOf(error)}).`);
-    }
-  }
-  async function settleOrphanWatch(entry, cause = "record-missing") {
-    const attempts = attemptsOf(entry);
-    if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
-      log(cause === "session-gone" ? `the deadline watch for ${entry.sessionId} still cannot resolve its Session after ${attempts + 1} checks; closing it (record-gone).` : `the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`);
-      await closeWatch(entry.sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "record-gone" });
-      return "closed";
-    }
-    attemptLedger.set(entry.receiptId, attempts + 1);
-    try {
-      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
-      attemptLedger.delete(entry.receiptId);
-    } catch (writeError) {
-      log(`the receipt outbox could not record the orphan check for ${entry.sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
-    }
-    return "pending";
-  }
-  async function checkDeadline(entry) {
-    const sessionId = entry.sessionId;
-    const lookup = await lookupRecord(sessionId);
-    if (!lookup.found) {
-      if (lookup.unreadable)
-        return "pending";
-      return settleOrphanWatch(entry);
-    }
-    const record = lookup.record;
-    if (typeof record.notifiedAt === "number") {
-      await closeWatch(sessionId, { status: "delivered", closedAt: now() });
-      return "closed";
-    }
-    try {
-      const entries = await readOutbox(outboxPath);
-      const receiptClosed = entries.some((entry2) => entry2.sessionId === sessionId && kindOf(entry2) === "receipt" && entry2.status !== "pending");
-      if (receiptClosed) {
-        await closeWatch(sessionId, { status: "delivered", closedAt: now() });
-        return "closed";
-      }
-    } catch (error) {
-      log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`);
-      return "pending";
-    }
-    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY;
-    if (now() < dueAt)
-      return "pending";
-    const controller = deps.controllerOf?.();
-    if (typeof controller?.resolveAgent !== "function" || typeof controller?.prompt !== "function")
-      return "pending";
-    const resolved = await resolveQuietly(controller, sessionId);
-    if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
-      return settleOrphanWatch(entry, "session-gone");
-    }
-    if (resolved.agent.status !== "idle")
-      return "pending";
-    const waitingOn = await firstBusyChild(sessionId, controller);
-    if (waitingOn !== undefined)
-      return "pending";
-    const dispatching = await resolveDispatcherTarget(record, botStateOpts);
-    let dispatcher = dispatching.sessionId;
-    let authoritative = dispatching.authoritative;
-    let botId = dispatching.botId;
-    if ((dispatcher === "" || !authoritative) && record.returnTo) {
-      try {
-        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home });
-        if (reResolved.sessionId !== "") {
-          dispatcher = reResolved.sessionId;
-          authoritative = true;
-          if (reResolved.botId !== undefined)
-            botId = reResolved.botId;
-        }
-      } catch {}
-    }
-    if (dispatcher === "" || dispatcher === sessionId) {
-      await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
-      return "closed";
-    }
-    if (!authoritative && dispatching.botKnown) {
-      const attempts = attemptsOf(entry);
-      if (attempts >= maxAttempts) {
-        log(`the deadline escalation for ${sessionId} kept having no authoritative target; giving up (dispatcher-gone).`);
-        await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
-        return "closed";
-      }
-      log(`the deadline escalation for ${sessionId} cannot be addressed: ${botLabelOf(botId, dispatching.botName)}'s current Session is unknown; the watch stays pending (${attempts + 1}/${maxAttempts}).`);
-      attemptLedger.set(entry.receiptId, attempts + 1);
-      try {
-        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
-        attemptLedger.delete(entry.receiptId);
-      } catch (writeError) {
-        log(`the receipt outbox could not record the deadline check for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
-      }
-      return "pending";
-    }
-    let target = await resolveQuietly(controller, dispatcher);
-    if (target === undefined || target.error !== undefined || target.agent === undefined) {
-      await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "dispatcher-gone" });
-      return "closed";
-    }
-    const overdueMinutes = Math.max(0, Math.round((now() - dueAt) / 60000));
-    const text = `[Dispatch deadline · ${typeof record.title === "string" && record.title !== "" ? record.title : "(untitled)"}] session ${sessionId} · due ${stamp(dueAt)} (${overdueMinutes} min overdue)
-No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡在哪，或手动收口。`;
-    try {
-      await controller.prompt({ requestId: randomUUID(), sessionId: dispatcher, mode: "queue", content: [{ type: "text", text }] }, AbortSignal.timeout(NOTIFY_TIMEOUT_MS));
-    } catch (error) {
-      log(`the deadline escalation for ${sessionId} did not go through (${reasonOf(error)}); it will retry with backoff.`);
-      const attempts = attemptsOf(entry);
-      if (attempts >= maxAttempts) {
-        log(`the deadline escalation for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`);
-        await closeWatch(sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "max-attempts" });
-        return "closed";
-      }
-      attemptLedger.set(entry.receiptId, attempts + 1);
-      try {
-        await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() } : item), now());
-        attemptLedger.delete(entry.receiptId);
-      } catch (writeError) {
-        log(`the receipt outbox could not record the deadline retry for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`);
-      }
-      return "pending";
-    }
-    log(`deadline escalation for ${sessionId} delivered to the dispatching Session ${dispatcher}.`);
-    try {
-      await mutateOutbox(outboxPath, (entries) => entries.map((item) => item.receiptId === entry.receiptId && item.status === "pending" ? { ...item, status: "delivered", closedAt: now(), deliveredTo: dispatcher, deadline: { ...item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }, escalated: true } } : item), now());
-    } catch (error) {
-      log(`the deadline watch for ${sessionId} could not be marked escalated on the receipt outbox (${reasonOf(error)}).`);
-    }
-    return "escalated";
-  }
   async function writeClosedReceipt(sessionId, dispatcher, returnTo, terminalKey, endTime, abandonedReason, turn, reason) {
     const entry = {
       receiptId: receiptIdOf(sessionId, terminalKey),
@@ -3358,20 +2500,6 @@ No terminal receipt yet. 超时请人介入：read_session_transcript 看它卡�
         }
       }
     }
-    for (const entry of pendingDeadlines(owed)) {
-      try {
-        const outcome = await checkDeadline(entry);
-        if (outcome === "escalated")
-          report.delivered += 1;
-        else if (outcome === "closed")
-          report.closed += 1;
-        else
-          report.pending += 1;
-      } catch (error) {
-        log(`the deadline watch for ${entry.sessionId} could not be checked (${reasonOf(error)}).`);
-        report.pending += 1;
-      }
-    }
     await armFromOutbox();
     return report;
   }
@@ -3491,7 +2619,7 @@ function reasonOf2(error) {
   return error instanceof Error ? error.message : String(error);
 }
 async function writeAtomicDefault(path, text) {
-  const dir = dirname5(path);
+  const dir = dirname4(path);
   await mkdir3(dir, { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile3(tmp, text, "utf8");
@@ -3702,9 +2830,9 @@ function installAutoResume(ctx, opts = {}) {
 }
 
 // src/panel.ts
-import { mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync2, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname6, join as join5 } from "node:path";
+import { dirname as dirname5, join as join5 } from "node:path";
 var PANEL_ROUTE = "/session-create/launch-options";
 var FALLBACK_PRESET_IDS = ["standard", "cordis", "chat", "ptc", "minimal"];
 var FALLBACK_PERMISSION = "danger-full-access";
@@ -3715,7 +2843,6 @@ var EDITABLE_FIELDS = [
   "permission",
   "preset",
   "team_mode",
-  "deadlineMinutes",
   "workspace",
   "folder",
   "workDir"
@@ -3955,13 +3082,6 @@ function buildFields(current, template, candidates, modelState) {
       hint: template.team_mode ? "宿主当前默认：开" : "宿主当前默认：关"
     },
     {
-      name: "deadlineMinutes",
-      kind: "number",
-      editable: true,
-      value: current.deadlineMinutes,
-      hint: template.deadlineMinutes === "" ? "空＝按台账历史自动估" : `宿主当前默认：${template.deadlineMinutes}`
-    },
-    {
       name: "workspace",
       kind: "select",
       editable: true,
@@ -4015,7 +3135,6 @@ async function readSnapshot(host, extra = {}) {
     permission: permissionState.source,
     preset: presetState.source,
     team_mode: "host",
-    deadlineMinutes: "host",
     workspace: workspaceState.source,
     folder: "host",
     workDir: "host"
@@ -4121,11 +3240,11 @@ function rewriteFields(text, patch) {
 `, reordered: true };
 }
 function writeAtomic(path, text) {
-  mkdirSync3(dirname6(path), { recursive: true });
+  mkdirSync2(dirname5(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync3(tmp, text, "utf8");
+  writeFileSync2(tmp, text, "utf8");
   try {
-    renameSync2(tmp, path);
+    renameSync(tmp, path);
   } catch (error) {
     try {
       unlinkSync(tmp);
@@ -4146,17 +3265,6 @@ async function readPatch(host, body) {
     if (field === "team_mode") {
       if (typeof value !== "boolean")
         throw new SessionCreateError("config-invalid", "launch-options.json: team_mode 必须是布尔值");
-      patch[field] = value;
-      continue;
-    }
-    if (field === "deadlineMinutes") {
-      if (value === "") {
-        patch[field] = "";
-        continue;
-      }
-      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-        throw new SessionCreateError("config-invalid", "launch-options.json: deadlineMinutes 必须是空串或正有限数");
-      }
       patch[field] = value;
       continue;
     }
@@ -4197,7 +3305,7 @@ async function writePatch(host, patch) {
   const path = launchOptionsPath(env, home);
   const before = loadLaunchConfig({ env, home, host: defaults });
   const expected = validateLaunchConfig({ ...before, ...patch });
-  const next = rewriteFields(readFileSync3(path, "utf8"), patch);
+  const next = rewriteFields(readFileSync2(path, "utf8"), patch);
   writeAtomic(path, next.text);
   const after = loadLaunchConfig({ env, home, host: defaults });
   if (JSON.stringify(after) !== JSON.stringify(expected)) {
@@ -4361,8 +3469,7 @@ var CREATE_DESCRIPTION_BASE = [
   "When `model` is omitted, the Session follows the host's global default model (selected in the DSH GUI). Pin a specific model only by giving `model` as `provider/model`; if an explicit model cannot be resolved, the Session still starts and the difference is reported in `modelNote`. A config file may also supply these launch options; see `launch-options.json`.",
   "The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.",
   "Use it to open a work line in a project without creating a Bot. The Session belongs to the user, not to any Bot.",
-  'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.',
-  "The plugin owns a deadline fallback for each dispatch: it arms an internal watch (duration from explicit `deadlineMinutes`, the local `launch-options.json` config, or the ledger history) and, if the Session is still unclosed at the deadline, it pings you once to step in. You do not arm or delete any schedule for this."
+  'When it finishes, that Session must write exactly one terminal mark in its final reply, and there are only two: [DISPATCH DONE] (the whole task is done) or [DISPATCH BLOCKED] (stopped: stuck, cannot continue, or the user must decide something). A turn that ends normally is answered only when that mark is present: with it you get a receipt, without it you get nothing, so a reply with no mark reads as "this round is over, still waiting on work I dispatched". A turn the host ends abnormally (aborted, interrupted, error, blocked, max-tokens) is answered differently: you get an end-of-turn receipt naming that reason, so an abnormal end never reads as "still running". Either way the receipt is written to disk before it is delivered and retried from there, so a restart or a crash no longer loses it. The plugin appends the mark requirement to the prompt automatically, so you do not need to repeat it; if your prompt already names a specific mark, the Session follows yours.'
 ].join(" ");
 var DISPATCH_CHECKLIST = [
   "派会话前先自问三句：",
@@ -4473,7 +3580,6 @@ function apply(ctx) {
       model: { type: "string", description: "Model for the new Session, written `provider/model`. Omit it and the Session follows the host's global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made." },
       effort: { type: "string", description: "Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session's own effort is passed through, unless `launch-options.json` has a non-empty `effort`." },
       team_mode: { type: "boolean", description: "true = enable the host's agent-team mode for the new Session right after it is created, before the prompt. When omitted, `launch-options.json` decides; `false` unless that config sets `team_mode` true. Fails closed: if the host has no such capability the Session is archived and nothing is started." },
-      deadlineMinutes: { type: "number", description: "Minutes for the plugin-owned deadline watch of this dispatch. Omit it and the local `launch-options.json` config or the ledger history decides; a watch only pings you once when the Session is still unclosed at the deadline." },
       return_to: { type: "string", description: 'Name, alias, or id of the Bot to receive the completion receipt (e.g. "设计" or "design"). If omitted, returns to the dispatching Session.' }
     },
     output,
@@ -4496,7 +3602,6 @@ function apply(ctx) {
         const permissionNote = result.permissionNote === undefined ? "" : `NOTE: ${result.permissionNote}`;
         const modelNote = result.modelNote === undefined ? "" : `NOTE: ${result.modelNote}`;
         const presetNote = result.presetNote === undefined ? "" : `- ${result.presetNote}`;
-        const deadlineNote = result.deadlineNote === undefined ? "" : `NOTE: ${result.deadlineNote}`;
         return [
           `Started a new Session in ${result.placement}.`,
           `- title: ${result.title}${renameNote}`,
@@ -4508,8 +3613,7 @@ function apply(ctx) {
           ...presetNote === "" ? [] : [presetNote],
           ...returnToNote === "" ? [] : [returnToNote],
           "The prompt is queued in the Session.",
-          ledgerNote,
-          ...deadlineNote === "" ? [] : [deadlineNote]
+          ledgerNote
         ].join(`
 `);
       } catch (error) {

@@ -9,7 +9,6 @@ import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
 setDefaultTimeout(TEST_TIMEOUT_MS)
 import {
   CONCLUSION_LINE_CLIP,
-  ORPHAN_WATCH_MAX_CHECKS,
   QUIET_WINDOW_MS,
   TERMINAL_MARKS,
   appendDispatch,
@@ -91,7 +90,7 @@ async function seed(ledgerPath: string, overrides: Partial<DispatchRecord> = {})
   return record
 }
 
-function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: string; progressStatePath?: string } = {}) {
+function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: string } = {}) {
   const ledgerPath = ledgerFor(name)
   const timers: Timer[] = []
   const prompts: Record<string, unknown>[] = []
@@ -166,9 +165,6 @@ function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: 
     ledger: ledgerPath,
     outboxPath,
     botStatePath: paths.botStatePath,
-    // 进度扫描的状态账：默认每例一份。共用目录下的同一份会让用例互相决定对方看到的 settledAt
-    // （进度问询的永久抑制戳），从而变成顺序依赖；要换落点就传 paths.progressStatePath。
-    progressStatePath: paths.progressStatePath ?? join(TMP_ROOT, 'notify-' + name + '.progress.json'),
     controllerOf: () => controller as unknown as HostCtx['sessionController'],
     now: () => clock,
     setTimer: (fn, ms) => {
@@ -1045,208 +1041,10 @@ describe('完成回执：落盘与重启补投（receipt outbox）', () => {
     expect((h.prompts[0].content as { text: string }[])[0].text).toContain('[NEEDS USER]')
   })
 
-  test('deadline watch：到点仍未收口 → 向派活方投一次请人介入，且只投一次', async () => {
-    const h = harness('deadline-escalate')
-    await seed(h.ledgerPath)
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-1',
-        mark: '',
-        endTime: 1_940_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 1_900_000,
-        deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
-      }),
-    )
-
-    const report = await h.notifier.reconcile()
-    expect(h.prompts).toHaveLength(1)
-    expect((h.prompts[0].content as { text: string }[])[0].text).toContain('超时请人介入')
-    expect(report.delivered).toBe(1)
-    const entries = await readOutbox(h.outboxPath)
-    expect(entries[0].status).toBe('delivered')
-    expect(entries[0].deadline?.escalated).toBe(true)
-
-    const again = await h.notifier.reconcile()
-    expect(h.prompts).toHaveLength(1)
-    expect(again.delivered).toBe(0)
-  })
-
-  test('deadline watch：未到点只续排下一次检查，不投递；账清空后定时器全部撤销', async () => {
-    const h = harness('deadline-future')
-    await seed(h.ledgerPath)
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-1',
-        mark: '',
-        endTime: 2_100_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 2_000_000,
-        deadline: { dueAt: 2_100_000, intervalMs: 60_000 },
-      }),
-    )
-
-    const report = await h.notifier.reconcile()
-    expect(h.prompts).toHaveLength(0)
-    expect(report.pending).toBe(1)
-    expect(h.timers.length).toBeGreaterThan(0)
-    expect(h.timers.every(timer => !timer.cancelled)).toBe(true)
-
-    await writeOutbox(h.outboxPath, [])
-    await h.notifier.reconcile()
-    // 断言适配（LEAD 2026-12-20 批准，见 apply-summary「改门禁留痕」）：回执账清空不再等于「定时器全摘」——
-    // 台账上 sess-1 还没有终态，进度扫描按 design「三条件全空才摘」继续占着这一个槽，间隔＝扫描节拍。
-    // 被断言的产品语义不变：回执与 deadline 都不再排定时器。
-    // 单槽纪律：新排的唤醒只会更短、不会更长，所以原先那次 deadline 检查（60 秒）照旧在场 ——
-    // 这一单之所以还有定时器，是因为台账上它仍无终态（第三类债），不是因为回执或 deadline。
-    const armed = h.timers.filter(timer => !timer.cancelled)
-    expect(armed).toHaveLength(1)
-    const firedAt = h.timers.indexOf(armed[0])
-    await fire(armed[0])
-    // 假定时器被点过之后仍留在数组里，所以只看「这一条之后新排的、且没被取消的」那一次唤醒。
-    const remaining = h.timers.slice(firedAt + 1).filter(timer => !timer.cancelled)
-    expect(remaining).toHaveLength(1)
-    expect(remaining[0].ms).toBe(30 * 60_000)
-  })
-
-  // 2026-12-22 CPU 放大：pending deadline watch 每分钟查一次，原实现在 dueAt 判断前先 resolveAgent（firstBusyChild 里还有一次），
-  // 每次空转都把宿主 session-persistence-jsonl 拖进 stat→findLog 全目录扫描。未到期只许读账，到期才解析会话。
-  test('deadline watch：未到 dueAt 不做 resolveAgent，到点才解析并升级', async () => {
-    const h = harness('deadline-before-due')
-    await seed(h.ledgerPath)
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-1',
-        mark: '',
-        endTime: 2_060_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 2_000_000,
-        deadline: { dueAt: 2_060_000, intervalMs: 60_000 },
-      }),
-    )
-
-    // 首轮 reconcile 会顺带跑一次进度扫描（那一路自己探台账）；跑完 nextScanAt 推到 30 分钟后，再清空探针计数。
-    await h.notifier.reconcile()
-    h.resolvedIds.length = 0
-
-    const beforeDue = await h.notifier.reconcile()
-    expect(beforeDue.pending).toBe(1)
-    expect(h.prompts).toHaveLength(0)
-    expect(h.resolvedIds).toEqual([])
-
-    h.tick(60_000)
-    const atDue = await h.notifier.reconcile()
-    expect(atDue.delivered).toBe(1)
-    expect(h.resolvedIds).toContain('sess-1')
-    expect(h.prompts).toHaveLength(1)
-    expect((h.prompts[0].content as { text: string }[])[0].text).toContain('超时请人介入')
-  })
-
-  // 实盘 2026-12-18 的旧账：dueAt 早过了约 100 小时，sessions 目录里连会话文件都没有。
-  // resolveAgent 解析不出来时不许当「非 idle」（那会永远 pending、每分钟再解析一次），按孤儿同一口径有限次收口。
-  test('deadline watch：到期但会话已解析不出来 → 不永久 pending，按上限收口 record-gone', async () => {
-    const h = harness('deadline-expired-gone', { resolveUndefined: ['sess-1'] })
-    await seed(h.ledgerPath)
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-1',
-        mark: '',
-        endTime: 1_940_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 1_900_000,
-        deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
-      }),
-    )
-
-    // 首轮 reconcile 会顺带跑一次进度扫描；此后每条检查都解析不出 sess-1，按上限累计到 record-gone。
-    for (let round = 0; round < ORPHAN_WATCH_MAX_CHECKS - 1; round += 1) {
-      const report = await h.notifier.reconcile()
-      expect(report.pending).toBe(1)
-      expect((await readOutbox(h.outboxPath))[0].status).toBe('pending')
-    }
-
-    const last = await h.notifier.reconcile()
-    expect(last.closed).toBe(1)
-    expect(last.pending).toBe(0)
-    const entries = await readOutbox(h.outboxPath)
-    expect(entries[0].status).toBe('abandoned')
-    expect(entries[0].abandonedReason).toBe('record-gone')
-    expect(h.prompts).toHaveLength(0)
-  })
-
-  // 台账里没有这一单 = 孤儿 watch：查满 ORPHAN_WATCH_MAX_CHECKS 次就以 record-gone 关账，
-  // 否则它永远续排、退化成常驻定时器（review F-12）。
-  test('deadline watch：台账里没有这一单 → 查满上限后以 record-gone 关账', async () => {
-    const h = harness('deadline-orphan')
-    // 故意不写台账：这一单在账上查不到。
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-gone',
-        mark: '',
-        endTime: 1_940_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 1_900_000,
-        deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
-      }),
-    )
-
-    // 前几次检查只续排，不关账。
-    for (let round = 0; round < ORPHAN_WATCH_MAX_CHECKS - 1; round += 1) {
-      const report = await h.notifier.reconcile()
-      expect(report.pending).toBe(1)
-      const entries = await readOutbox(h.outboxPath)
-      expect(entries[0].status).toBe('pending')
-    }
-
-    const last = await h.notifier.reconcile()
-    expect(last.closed).toBe(1)
-    expect(last.pending).toBe(0)
-    const entries = await readOutbox(h.outboxPath)
-    expect(entries[0].status).toBe('abandoned')
-    expect(entries[0].abandonedReason).toBe('record-gone')
-    // 关账后不再续排：定时器全部撤销。
-    expect(h.timers.every(timer => timer.cancelled)).toBe(true)
-  })
-
-  // 台账读不出来（不是「记录不在」）不能判成孤儿：不累加次数、不关账。
-  test('deadline watch：台账读不出来 → 不算孤儿，照旧续排', async () => {
-    const h = harness('deadline-ledger-unreadable')
-    await writeOutbox(
-      h.outboxPath,
-      enqueueDeadline([], {
-        sessionId: 'sess-1',
-        mark: '',
-        endTime: 1_940_000,
-        status: 'pending',
-        attempts: 0,
-        createdAt: 1_900_000,
-        deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
-      }),
-    )
-    // 台账落点写成一个目录 ⇒ readLedger 抛 ledger-unreadable。
-    await mkdir(h.ledgerPath, { recursive: true })
-
-    for (let round = 0; round < ORPHAN_WATCH_MAX_CHECKS + 1; round += 1) {
-      const report = await h.notifier.reconcile()
-      expect(report.pending).toBe(1)
-      const entries = await readOutbox(h.outboxPath)
-      expect(entries[0].status).toBe('pending')
-      expect(entries[0].attempts).toBe(0)
-    }
-  })
-
-  test('重启 reconcile：盘上同时有 receipt 与 deadline 两类 pending 都接管；receipt 投出时连带收掉 watch', async () => {
-    const h = harness('deadline-restart-both')
+  // 2026-12-22 用户拍板：deadline watch 整条功能移除。重启 reconcile 只接管 receipt；
+  // 盘上遗留的 pending deadline 条目按普通数据留着，不投、不查、不改。
+  test('重启 reconcile：只接管 receipt 的 pending；deadline 条目不再处理', async () => {
+    const h = harness('restart-receipt-only')
     await seed(h.ledgerPath)
     await writeOutbox(
       h.outboxPath,
@@ -1280,9 +1078,9 @@ describe('完成回执：落盘与重启补投（receipt outbox）', () => {
     expect(report.delivered).toBe(1)
     const entries = await readOutbox(h.outboxPath)
     expect(entries.find(entry => entry.receiptId === 'sess-1@10')?.status).toBe('delivered')
-    expect(entries.find(entry => entry.receiptId === 'sess-1@deadline')?.status).toBe('delivered')
-    expect(h.timers).toHaveLength(0)
+    expect(entries.find(entry => entry.kind === 'deadline')?.status).toBe('pending')
   })
+
 })
 
 describe('完成回执：接线', () => {
@@ -1343,7 +1141,6 @@ describe('完成回执：接线', () => {
     const notifier = installDispatchNotify(ctx, {
       ledger: ledgerPath,
       quietMs: 1,
-      progressStatePath: join(TMP_ROOT, 'notify-installed.progress.json'),
     })
     expect(notifier).toBeDefined()
     expect(handlers).toHaveLength(1)
@@ -1407,8 +1204,7 @@ describe('完成回执：接线', () => {
         { agent: { session: { id: 'chief-1' } } },
       )
       expect(text).toContain('sess-built')
-      // 台账里只有刚这一条（没有 notifiedAt）⇒ 有效样本 0 条，如实说样本不够。
-      expect(text).toContain('NOTE: no deadline watch was armed: fewer than 5 completed dispatches are on the ledger, so no duration can be suggested yet.')
+
       expect((await readLedger(ledgerPath))[0].dispatcherSessionId).toBe('chief-1')
     } finally {
       if (previous === undefined) delete process.env.DSH_SESSION_CREATE_LEDGER
@@ -1418,7 +1214,7 @@ describe('完成回执：接线', () => {
     }
   })
 
-  test('构建产物：台账够 5 条有效样本时，create_session 自己建 deadline watch，派活方不再建任何调度任务', async () => {
+  test('构建产物：台账够 5 条有效样本时，create_session 也不再建 deadline watch', async () => {
     const ledgerPath = ledgerFor('built-deadline')
     const previous = process.env.DSH_SESSION_CREATE_LEDGER
     const previousOutbox = process.env.DSH_SESSION_CREATE_OUTBOX
@@ -1437,17 +1233,14 @@ describe('完成回执：接线', () => {
         { title: '复核单', prompt: '跑一下第三章', workspace: 'ws-1' },
         { agent: { session: { id: 'chief-1' } } },
       )
-      // p95 = 88 分钟 → ×1.2 = 105.6 → ceil = 106 分钟。
-      expect(text).toContain('NOTE: an internal deadline watch was armed for this dispatch (106 minutes)')
-      expect(text).not.toContain('Suggested one-shot deadline')
-      expect(spec.description).toContain('The plugin owns a deadline fallback for each dispatch')
+      expect(text).not.toContain('deadline watch')
+      expect(spec.description).not.toContain('deadline')
       expect(spec.description).not.toContain('schedule_create')
       expect(spec.description).not.toContain('schedule_edit')
       expect(text).not.toContain('schedule_create')
       expect(text).not.toContain('schedule_edit')
       const watch = (await readOutbox(outboxFor('built-deadline'))).find(entry => entry.kind === 'deadline')
-      expect(watch).toBeDefined()
-      expect(watch?.deadline?.intervalMs).toBe(60_000)
+      expect(watch).toBeUndefined()
     } finally {
       if (previous === undefined) delete process.env.DSH_SESSION_CREATE_LEDGER
       else process.env.DSH_SESSION_CREATE_LEDGER = previous
@@ -1455,6 +1248,7 @@ describe('完成回执：接线', () => {
       else process.env.DSH_SESSION_CREATE_OUTBOX = previousOutbox
     }
   })
+
 })
 
 describe('投递串行化：同一张回执不会投两次', () => {

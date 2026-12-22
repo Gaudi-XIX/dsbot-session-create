@@ -11,14 +11,11 @@ import {
   RECEIPT_BACKOFF_MS,
   RECEIPT_MAX_ATTEMPTS,
   RECEIPT_OUTBOX_DISABLE_ENV,
-  closeDeadline,
   closeEntry,
   defaultOutboxPath,
-  enqueueDeadline,
   enqueueEntry,
   kindOf,
   mutateOutbox,
-  pendingDeadlines,
   pendingOf,
   readOutbox,
   receiptIdOf,
@@ -27,7 +24,7 @@ import {
   type ReceiptClosePatch,
   type ReceiptEntry,
 } from './outbox'
-import { PRESET_DEFAULT_MARK, PRESET_HOST_MARK, PROGRESS_CONFIG_FILE, loadLaunchConfig, loadProgressConfig, type LaunchConfig } from './config'
+import { PRESET_DEFAULT_MARK, PRESET_HOST_MARK, loadLaunchConfig, type LaunchConfig } from './config'
 import {
   MCP_PREFIX,
   SURFACE_MODULES,
@@ -36,15 +33,6 @@ import {
   missingSurfaces,
   parseRequired,
 } from './preset-surface'
-import {
-  PROGRESS_STATE_FILE,
-  batchKeyOf,
-  hasUnsettled,
-  planScan,
-  readProgressState,
-  writeProgressState,
-  type SessionProbe,
-} from './progress-inquiry'
 
 export const PROMPT_TIMEOUT_MS = 30_000
 // 读历史是一次本地分页查询，比投递更快，给 20 秒足够。
@@ -279,7 +267,6 @@ export type CreateArgs = {
   model?: string
   effort?: string
   team_mode?: boolean
-  deadlineMinutes?: number | string
   return_to?: string
 }
 export type SessionOptions = {
@@ -295,7 +282,6 @@ export type SessionOptions = {
   /** 只有模型被钉死时才透传给 selectModel；没钉模型时不产生任何 selectModel 调用。 */
   effort?: string
   team_mode?: boolean
-  deadlineMinutes?: number
   /** 位置：显式参数先落到这里，`launch-options.json` 的默认值只补缺（见 mergeLaunchConfig）。 */
   workspace?: string
   folder?: string
@@ -325,9 +311,6 @@ export type CreateResult = {
   model?: string
   effort?: string
   team_mode?: boolean
-  deadlineMinutes?: number
-  /** deadline watch 的如实说明：没建 watch 的原因（无样本 / 账写失败）都写在这里。 */
-  deadlineNote?: string
   modelNote?: string
   permissionNote?: string
   ledgerError?: string
@@ -413,14 +396,6 @@ function resolveDefaultPermission(ctx: HostCtx, options: SessionOptions): string
   return 'the `permission` option was omitted, so the Session was opened at "' + FULL_PERMISSION + '" (a permission preset is chosen only when `permission` is given).'
 }
 
-function normalizeDeadlineMinutes(value: number | string | undefined): number | undefined {
-  if (value === undefined || value === '') return undefined
-  const minutes = typeof value === 'number' ? value : Number(value.trim())
-  if (!Number.isFinite(minutes) || minutes <= 0) {
-    throw new SessionCreateError('config-invalid', `deadlineMinutes must be a positive finite number; got ${String(value)}`)
-  }
-  return minutes
-}
 
 function normalizeTeamMode(value: boolean | string | undefined): boolean | undefined {
   if (value === undefined || value === '') return undefined
@@ -457,7 +432,6 @@ export function readOptions(args: CreateArgs): SessionOptions {
   const model = args?.model?.trim() || undefined
   const effort = args?.effort?.trim() || undefined
   const teamMode = normalizeTeamMode(args?.team_mode)
-  const deadlineMinutes = normalizeDeadlineMinutes(args?.deadlineMinutes)
   const permission = args?.permission?.trim() || undefined
   const requires = normalizeRequires(args?.requires)
   return {
@@ -467,7 +441,6 @@ export function readOptions(args: CreateArgs): SessionOptions {
     ...(permission === undefined ? {} : { permission }),
     ...(effort === undefined ? {} : { effort }),
     ...(teamMode === undefined ? {} : { team_mode: teamMode }),
-    ...(deadlineMinutes === undefined ? {} : { deadlineMinutes }),
   }
 }
 
@@ -489,9 +462,6 @@ function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { per
     presetFromConfig = true
   }
   if (options.team_mode === undefined && config.team_mode) options.team_mode = true
-  if (options.deadlineMinutes === undefined && config.deadlineMinutes !== '') {
-    options.deadlineMinutes = config.deadlineMinutes
-  }
   // 位置的定序只在这一处表达：显式参数 > 配置 workDir > 配置 workspace > 配置 folder。显式给了任何一项就整段跳过，
   // 合并位都不单独补——否则「显式 folder + 配置 workspace」会拼出一个 two-placements。
   // workDir 是「工作会话落点目录」：设了就把所有没显式给位置的工作会话钉到这一个目录，压过另两个配置默认值。
@@ -1133,7 +1103,6 @@ export async function createSessionIn(
     ...(model === undefined ? {} : { model }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
     ...(options.team_mode === undefined ? {} : { team_mode: options.team_mode }),
-    ...(options.deadlineMinutes === undefined ? {} : { deadlineMinutes: options.deadlineMinutes }),
   }
 
   try {
@@ -1177,7 +1146,6 @@ export async function createSessionIn(
       ...(applied.model === undefined ? {} : { model: applied.model }),
       ...(applied.effort === undefined ? {} : { effort: applied.effort }),
       ...(applied.team_mode === undefined ? {} : { team_mode: applied.team_mode }),
-      ...(applied.deadlineMinutes === undefined ? {} : { deadlineMinutes: applied.deadlineMinutes }),
       ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
       ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
       ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
@@ -1186,53 +1154,6 @@ export async function createSessionIn(
     ledgerError = error instanceof Error ? error.message : String(error)
   }
 
-  // deadline watch（插件自管的兜底）：显式参数 > 配置 > 近 30 条样本的 p95×1.2；样本不足就不建，
-  // 如实出 note。记账失败（含 outbox 被禁用）不失败整单 —— 兜底缺席要被看见，但不许拖垮派单。
-  let deadlineNote: string | undefined
-  const outboxDisabled = ((opts.env ?? process.env).DSH_SESSION_CREATE_OUTBOX_DISABLE ?? '').trim() === '1'
-  if (ledgerError === undefined && !outboxDisabled) {
-    let minutes = options.deadlineMinutes
-    if (minutes === undefined) {
-      try {
-        const seconds = suggestDeadlineSeconds(await readLedger(ledgerPath))
-        if (seconds !== undefined) minutes = seconds / 60
-      } catch {
-        // 样本读不出来就当没有样本：不建 watch，下面如实说。
-      }
-    }
-    if (minutes === undefined) {
-      deadlineNote = 'no deadline watch was armed: fewer than 5 completed dispatches are on the ledger, so no duration can be suggested yet.'
-    } else {
-      const dispatchedAt = Date.now()
-      const dueAt = dispatchedAt + minutes * 60_000
-      try {
-        await mutateOutbox(
-          defaultOutboxPath(opts.env ?? process.env, opts.home ?? homedir(), ledgerPath),
-          entries =>
-            enqueueDeadline(entries, {
-              sessionId,
-              dispatcherSessionId: targetDispatcherSessionId,
-              ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
-              ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
-              mark: '',
-              endTime: dueAt,
-              status: 'pending',
-              attempts: 0,
-              createdAt: dispatchedAt,
-              deadline: { dueAt, intervalMs: 60_000 },
-            }),
-          dispatchedAt,
-        )
-        deadlineNote = `an internal deadline watch was armed for this dispatch (${Math.round(minutes)} minutes): the plugin checks quietly, and if the Session is still unclosed at the deadline it asks you once to step in.`
-      } catch (error) {
-        deadlineNote = `no deadline watch was armed: the receipt outbox could not record it (${error instanceof Error ? error.message : String(error)}).`
-      }
-    }
-  } else if (ledgerError !== undefined) {
-    deadlineNote = 'no deadline watch was armed: the dispatch ledger could not be written, so there is nothing to watch.'
-  } else {
-    deadlineNote = 'no deadline watch was armed: the receipt outbox is disabled by DSH_SESSION_CREATE_OUTBOX_DISABLE=1.'
-  }
 
   return {
     sessionId,
@@ -1245,7 +1166,6 @@ export async function createSessionIn(
     ...(permissionNote === undefined ? {} : { permissionNote }),
     ...(modelNote === undefined ? {} : { modelNote }),
     ...(ledgerError === undefined ? {} : { ledgerError }),
-    ...(deadlineNote === undefined ? {} : { deadlineNote }),
     ...(returnToBot === undefined ? {} : { returnTo: returnToBot }),
     ...(returnToSessionId === undefined ? {} : { returnToSessionId }),
   }
@@ -1332,7 +1252,7 @@ async function readBotState(path: string): Promise<BotState | undefined> {
 
 type BotStateOpts = { botStatePath?: string; env?: Record<string, string | undefined>; home?: string; botState?: BotState }
 
-/** 一次读、多批用：调用方（runProgressScan）先读一次再传下去。 */
+/** 一次读、多批用：调用方先读一次再传下去。 */
 async function loadBotState(opts: BotStateOpts): Promise<BotState | undefined> {
   return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
 }
@@ -2410,16 +2330,12 @@ export type NotifierDeps = {
   botStatePath?: string
   /** 回执待办账的落点，缺省按 `defaultOutboxPath` 从台账目录算（见 `src/outbox.ts`）。 */
   outboxPath?: string
-  /** deadline watch 的只读检查间隔，缺省 60 秒。 */
-  deadlineCheckMs?: number
+
   /** 重试退避表，缺省 `RECEIPT_BACKOFF_MS`。 */
   backoffMs?: readonly number[]
   /** 一条账最多试几次，缺省 `RECEIPT_MAX_ATTEMPTS`。 */
   maxAttempts?: number
-  /** 进度问询的阈值文件，缺省按台账同目录算（`progress-config.json`）。 */
-  progressConfigPath?: string
-  /** 进度问询的状态账，缺省按台账同目录算（`progress-inquiry.json`）。 */
-  progressStatePath?: string
+
 }
 
 /** 一次投递尝试的结局：投出去了 / 没得投也不用再投 / 还欠着，留给下一次。 */
@@ -2484,12 +2400,6 @@ const ENDING_SENTENCES: Record<string, string> = {
   [ENDING_UNKNOWN]: 'the host reported no reason at all',
 }
 
-/**
- * 台账里已经没有这一单的 deadline watch，最多再查这么多次就以 `record-gone` 关账。
- * 出处：review finding F-12（孤儿 watch 永不收口 ⇒ 退化成常驻 60 秒定时器）。
- * 取值 5 次 × 默认 60 秒检查间隔 ≈ 5 分钟：够跨过台账被重写/轮转造成的瞬时消失，又不至于永远挂着。
- */
-export const ORPHAN_WATCH_MAX_CHECKS = 5
 
 export function receiptText(record: { title?: unknown }, sessionId: string, endTime: number, mark: string, turn?: number, reason?: string, conclusion?: string, ending?: string): string {
   const title = typeof record?.title === 'string' && record.title !== '' ? record.title : '(untitled)'
@@ -2557,27 +2467,15 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   const outboxOff = ((deps.env ?? process.env)[RECEIPT_OUTBOX_DISABLE_ENV] ?? '').trim() === '1'
   const backoff = deps.backoffMs ?? RECEIPT_BACKOFF_MS
   const maxAttempts = deps.maxAttempts ?? RECEIPT_MAX_ATTEMPTS
-  const deadlineCheckMs = Math.max(1, deps.deadlineCheckMs ?? 60_000)
   const botStateOpts = { botStatePath: deps.botStatePath, env: deps.env, home: deps.home }
 
-  // 进度问询：阈值只在实例创建时读一次（改文件要重启宿主才生效，与 launch-options.json 同口径），
-  // 状态账与台账同目录。阈值文件被判无效（未知键/错类型）时整条扫描旁路，只留一行日志 ——
-  // 背景扫描不许对派单主链路有任何否决力（见 `src/config.ts` 的 PROGRESS_CONFIG_FILE 段）。
-  const progressConfigPath = deps.progressConfigPath ?? join(dirname(ledgerPath), PROGRESS_CONFIG_FILE)
-  const progressStatePath = deps.progressStatePath ?? join(dirname(ledgerPath), PROGRESS_STATE_FILE)
-  const progressLoad = loadProgressConfig(progressConfigPath, log)
-  const progressOff = progressLoad.disabled
-  if (progressOff) log(`the progress scan is off: ${progressLoad.reason}`)
-  const progressConfig = progressLoad.config
-  // 下一次扫描的绝对时刻，只活在内存里：初值＝实例创建时刻（起来先扫一次），重启后本来就该重新观测。
-  let nextScanAt = now()
 
   const pending = new Map<string, PendingQuiet>()
   // 同一实例内「这一段静默期已经投过」的会话。turn/start 时清掉：新一轮跑完允许再投一条。
   const notified = new Set<string>()
   // 结局账写盘失败时盘上查不到这一张，只能靠进程内记住「这个 receiptId 已经投过」，防止同一次收尾投两遍。
   const endingSent = new Set<string>()
-  // 唯一的注入定时器槽：receipt 退避与 deadline 检查共用。一次只排一个，取下一次该醒的最早时刻。
+  // 唯一的注入定时器槽：只为 receipt 退避服务。一次只排一个，取下一次该醒的最早时刻。
   let retryHandle: unknown
   let retryAt = Number.POSITIVE_INFINITY
   // 记账写盘失败时盘上 attempts 停在旧值，而退避档与上限判定都读盘上值 —— 于是永远首档、上限永不触发。
@@ -2653,11 +2551,8 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
 
   /**
    * 唯一的定时器槽：只有当 `delay` 比当前已排的等待更短时才重排。
-   * 这样 receipt 退避、deadline 检查与进度扫描节拍共用一个注入点，不另起第二个定时器。
-   * **收窄（2026-12-20）**：本槽此前等价于「回执账上还欠着时才存在」。现在多了第三类债 ——
-   * 台账上还有「无终态」的派单（进度扫描的候选），所以它不再等于「没有欠账就没有定时器」，
-   * 而是「三类债全空才摘」（摘除条件见 `armFromOutbox`）。让出的是旧保证的绝对性，
-   * 换来的是「在跑但不出活」有确定性节拍可察；账上一单不欠时它照旧摘掉。
+   * 只有 receipt 退避会占这个槽；没有欠账就摘掉。
+   * 收窄（2026-12-20）：本槽此前等价于「回执账上还欠着时才存在」。
    * `retryAt` 存的是**相对 delay**（还要等多久），不是绝对时刻。
    */
   function armRetry(delay: number): void {
@@ -2673,16 +2568,9 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   }
 
   /**
-   * 按盘上三类债算出下一次该醒的时刻：receipt 用退避档，deadline 用最近的检查点，
-   * 进度扫描用它自己的节拍（`nextScanAt`）。
-   * 三类债全空才摘掉定时器（摘除条件见下）；一类都没有时一次都不 arm。
+   * 按盘上欠着的 receipt 算出下一次该醒的时刻（退避档）；没有欠账就摘掉定时器。
    */
   async function armFromOutbox(readEntries?: ReceiptEntry[]): Promise<void> {
-    // 唤醒点就是节拍检查点：静默窗口到点、结局投递这两条路不经过 reconcileOnce，
-    // 少了这一步它们会带着历史值 nextScanAt 去 arm，算出 1ms 的空转定时器。
-    // progressTick 幂等（先把 nextScanAt 推到下一拍再扫），同一次 pass 里重复调只是一次比较。
-    // **这是本文件里唯一一处 progressTick 调用**：reconcileOnce 两个分支末尾都会走到这里。
-    await progressTick()
     let entries: ReceiptEntry[]
     if (readEntries !== undefined) {
       entries = readEntries
@@ -2695,124 +2583,19 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       }
     }
     const owed = pendingOf(entries)
-    const deadlines = pendingDeadlines(entries)
-    // 第三类债：台账上还有「无终态」的派单（进度扫描的候选）。它不在回执账里，只能读台账判断；
-    // 台账读不出来按「这一路不 arm」处理（fail-open），回执与 deadline 两路照常唤醒。
-    const progressDebt = progressOff ? false : await hasUnsettledDispatches(entries)
-    if (owed.length === 0 && deadlines.length === 0 && !progressDebt) {
+    if (owed.length === 0) {
       disarmRetry()
       return
     }
     let next = Number.POSITIVE_INFINITY
-    if (progressDebt) next = Math.min(next, Math.max(1, nextScanAt - now()))
     const receipts = owed.filter(entry => kindOf(entry) === 'receipt')
     if (receipts.length > 0) {
       const attempts = receipts.reduce((most, entry) => Math.max(most, attemptsOf(entry)), 0)
       next = Math.min(next, retryDelayOf(attempts, backoff))
     }
-    if (deadlines.length > 0) {
-      const soonestDue = deadlines.reduce((min, entry) => Math.min(min, entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY)
-      // 到点之前每 deadlineCheckMs 只读检查一次；已过期就尽快（一个检查间隔）触发。
-      next = Math.min(next, Math.max(1, soonestDue - now()), deadlineCheckMs)
-    }
     armRetry(next)
   }
 
-  /**
-   * 台账上还有没有「无终态」的会话：进度扫描要不要留一路唤醒就看它。
-   * 读台账失败只出一行声并当作「没有」—— 这一路只管背景扫描，不许把回执与 deadline 的布线带塌。
-   */
-  async function hasUnsettledDispatches(receipts: ReceiptEntry[]): Promise<boolean> {
-    try {
-      const rows = await readLedger(ledgerPath)
-      return hasUnsettled({ rows, receipts, state: readProgressState(progressStatePath, { log }) })
-    } catch (error) {
-      log(`the dispatch ledger could not be read, so the progress scan was not scheduled this round (${reasonOf(error)}).`)
-      return false
-    }
-  }
-
-  /** 到点就跑一次扫描：节拍由 scanMinutes 定，早于节拍连着叫它也不会重复扫。 */
-  async function progressTick(): Promise<void> {
-    if (progressOff) return
-    if (now() < nextScanAt) return
-    // 先推进节拍再扫：扫描自己出错也不会把下一次退化成「每次唤醒都扫」。
-    nextScanAt = now() + progressConfig.scanMinutes * 60_000
-    try {
-      await runProgressScan()
-    } catch (error) {
-      log(`the progress scan failed (${reasonOf(error)}).`)
-    }
-  }
-
-  /**
-   * 一次进度扫描（纯脚本，无模型判断）：采集 → `planScan` 出计划 → 按计划投消息 → 状态账原子落盘。
-   * 全链 fail-open：任何一步读不出来都只出一行声，绝不连累回执与 deadline 的既有布线。
-   */
-  async function runProgressScan(): Promise<void> {
-    let rows: DispatchRecord[]
-    try {
-      rows = await readLedger(ledgerPath)
-    } catch (error) {
-      log(`the progress scan skipped this round: the dispatch ledger could not be read (${reasonOf(error)}).`)
-      return
-    }
-    let receipts: ReceiptEntry[]
-    try {
-      receipts = await readOutbox(outboxPath)
-    } catch (error) {
-      log(`the progress scan skipped this round: the receipt outbox could not be read (${reasonOf(error)}).`)
-      return
-    }
-    const state = readProgressState(progressStatePath, { log })
-    const controller = deps.controllerOf?.()
-    // 逐会话探一次宿主状态：只看 status 与 session.seq，不读正文（读正文会写台账 lastReadSeq）。
-    const probes: Record<string, SessionProbe> = {}
-    for (const row of rows) {
-      if (probes[row.sessionId] !== undefined) continue
-      if (typeof controller?.resolveAgent !== 'function') {
-        probes[row.sessionId] = { ok: false, reason: 'this harness has no sessionController.resolveAgent' }
-        continue
-      }
-      const resolved = await resolveQuietly(controller, row.sessionId)
-      if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
-        probes[row.sessionId] = { ok: false, reason: 'the harness would not resolve this Session' }
-        continue
-      }
-      const status = typeof resolved.agent.status === 'string' ? resolved.agent.status : undefined
-      const rawSeq = Number(resolved.agent.session?.seq)
-      const seq = Number.isFinite(rawSeq) ? rawSeq : undefined
-      probes[row.sessionId] = { ok: true, ...(status === undefined ? {} : { status }), ...(seq === undefined ? {} : { seq }) }
-    }
-    // 派单方目标：每个批键只解析一次；Bot 状态整场扫描只读一次（不同派单方再多也不重复读）。
-    const dispatchers: Record<string, string> = {}
-    const botState = await loadBotState(botStateOpts)
-    for (const row of rows) {
-      const key = batchKeyOf(row)
-      if (key === '' || dispatchers[key] !== undefined) continue
-      const target = await resolveDispatcherTarget(row, { ...botStateOpts, botState })
-      dispatchers[key] = target.sessionId
-    }
-    const plan = planScan({ now: now(), config: progressConfig, state, rows, receipts, probes, dispatchers })
-    let sent = 0
-    for (const send of plan.sends) {
-      if (typeof controller?.prompt !== 'function') break
-      try {
-        await controller.prompt(
-          { requestId: send.requestId, sessionId: send.to, mode: 'queue', content: [{ type: 'text', text: send.text }] },
-          AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
-        )
-        sent += 1
-      } catch (error) {
-        // 投不出去也照旧记戳（requestId 是确定值，重放由宿主去重）：每 30 分钟重投同一条只会变成骚扰。
-        log(`the progress ${send.kind} for ${send.to} did not go through (${reasonOf(error)}).`)
-      }
-    }
-    writeProgressState(progressStatePath, plan.nextState, { log })
-    log(
-      `progress scan: ${plan.candidates} candidate(s), ${plan.settled} settled, ${plan.undecidable} undecidable, ${sent} message(s) sent.`,
-    )
-  }
 
   /**
    * 台账读失败与「这一单确实不在台账」是两回事：前者只是一时读不到，不能当成孤儿关账。
@@ -3113,212 +2896,6 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     return 'delivered'
   }
 
-  /** 收 deadline watch（只收 deadlineId 那条）。盘上失败只出声。 */
-  async function closeWatch(
-    sessionId: string,
-    patch: { status: 'delivered' | 'abandoned'; closedAt: number; abandonedReason?: ReceiptAbandonReason } = { status: 'delivered', closedAt: now() },
-  ): Promise<void> {
-    try {
-      await mutateOutbox(outboxPath, entries => closeDeadline(entries, sessionId, patch), now())
-    } catch (error) {
-      log(`the deadline watch for ${sessionId} could not be closed on the receipt outbox (${reasonOf(error)}).`)
-    }
-  }
-
-  /**
-   * 有界收口：台账里已经没有这一单（不是读失败），或宿主已经解析不出这个会话（会话文件被清掉）。
-   * 两种情形都没有标题、也没有可以叫醒的派活方，它唯一还能等的是「那一行重新出现 / 会话重新可解析」。
-   * 给有限次检查（每次一个检查间隔）就关账：否则它会变成一个永远续排的 60 秒定时器，账上这条 pending 也永不出清。
-   */
-  async function settleOrphanWatch(entry: ReceiptEntry, cause: 'record-missing' | 'session-gone' = 'record-missing'): Promise<'closed' | 'pending'> {
-    const attempts = attemptsOf(entry)
-    // 这一次检查本身就是第 attempts + 1 次：查满 ORPHAN_WATCH_MAX_CHECKS 次仍看不到这一单 / 解析不出这个会话就收账，
-    // 否则这条 watch 永远续排，退化成一条只为孤儿账活着的定时器。
-    // 定时器本身此刻未必只装着它：进度扫描的候选也算债（见 `armFromOutbox` 的三条件）。
-    if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
-      log(
-        cause === 'session-gone'
-          ? `the deadline watch for ${entry.sessionId} still cannot resolve its Session after ${attempts + 1} checks; closing it (record-gone).`
-          : `the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`,
-      )
-      await closeWatch(entry.sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'record-gone' })
-      return 'closed'
-    }
-    attemptLedger.set(entry.receiptId, attempts + 1)
-    try {
-      await mutateOutbox(
-        outboxPath,
-        entries =>
-          entries.map(item =>
-            item.receiptId === entry.receiptId && item.status === 'pending'
-              ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
-              : item,
-          ),
-        now(),
-      )
-      attemptLedger.delete(entry.receiptId)
-    } catch (writeError) {
-      log(`the receipt outbox could not record the orphan check for ${entry.sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
-    }
-    return 'pending'
-  }
-
-  /**
-   * deadline watch 的每次只读检查（到期升级除外）：
-   * ① 台账已 notifiedAt 或同会话 receipt 已收口 → 收掉 watch；
-   * ② 未到 dueAt → 续排（先判它：watch 每 deadlineCheckMs 查一次，提前 resolveAgent 会把宿主会话存储拖进全目录扫描）；
-   * ③ 宿主报它还在跑（非 idle / 自己派的活没停）→ 续排，不打扰；
-   * ④ 到了 dueAt 仍未收口 → 向派活方投一次「超时请人介入」，标 escalated 并关闭；投不出去按退避重试（复用 maxAttempts 上限）。
-   * 到期后宿主解析不出这个会话（会话文件已不在）→ 按孤儿同一口径有限次收口（record-gone），不空转。
-   * 台账里已经没有这一单（且不是读失败）→ 走 settleOrphanWatch，有限次后以 record-gone 关账。
-   * 返回 closed = watch 已终态；escalated = 本次把人叫醒了；pending = 还要再查。
-   */
-  async function checkDeadline(entry: ReceiptEntry): Promise<'closed' | 'escalated' | 'pending'> {
-    const sessionId = entry.sessionId
-    const lookup = await lookupRecord(sessionId)
-    if (!lookup.found) {
-      // 读失败不能判成孤儿：那只是一时读不到，watch 照旧等着（不累加次数）。
-      if (lookup.unreadable) return 'pending'
-      return settleOrphanWatch(entry)
-    }
-    const record = lookup.record
-    if (typeof record.notifiedAt === 'number') {
-      await closeWatch(sessionId, { status: 'delivered', closedAt: now() })
-      return 'closed'
-    }
-    // receipt 侧已经收口（无论投出还是放弃）⇒ watch 没有存在的意义了；一条 receipt 都还没有时
-    // 不收 —— 那正是「永远不会有人来补回执」的情形，到期就该叫人。
-    try {
-      const entries = await readOutbox(outboxPath)
-      const receiptClosed = entries.some(entry2 => entry2.sessionId === sessionId && kindOf(entry2) === 'receipt' && entry2.status !== 'pending')
-      if (receiptClosed) {
-        await closeWatch(sessionId, { status: 'delivered', closedAt: now() })
-        return 'closed'
-      }
-    } catch (error) {
-      log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`)
-      return 'pending'
-    }
-    // 未到 dueAt 之前只读账，不碰宿主：pending watch 每 deadlineCheckMs 查一次，提前 resolveAgent（firstBusyChild 里还有一次）
-    // 会把宿主会话存储拖进 stat→findLog 全目录扫描，主进程单核跑满（2026-12-22 的 CPU 放大事故）。
-    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY
-    if (now() < dueAt) return 'pending'
-    const controller = deps.controllerOf?.()
-    if (typeof controller?.resolveAgent !== 'function' || typeof controller?.prompt !== 'function') return 'pending'
-    const resolved = await resolveQuietly(controller, sessionId)
-    // 宿主解析不出来 = 这个会话在盘上已经没了（实盘 2026-12-18 的旧账就是这种）：不能当「还在跑」，
-    // 否则每 deadlineCheckMs 都 resolveAgent 一次、且永远 pending。按孤儿同一口径有限次收口。
-    if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
-      return settleOrphanWatch(entry, 'session-gone')
-    }
-    if (resolved.agent.status !== 'idle') return 'pending'
-    // 只有确认 idle 才看它自己派的活；非 idle 时多解析子会话只是白烧 CPU。
-    const waitingOn = await firstBusyChild(sessionId, controller)
-    if (waitingOn !== undefined) return 'pending'
-
-    // 到期升级：向派活方（缺派活方 id 时沿 returnTo 找）投一次请人介入。
-    const dispatching = await resolveDispatcherTarget(record, botStateOpts)
-    let dispatcher = dispatching.sessionId
-    let authoritative = dispatching.authoritative
-    let botId = dispatching.botId
-    if ((dispatcher === '' || !authoritative) && record.returnTo) {
-      try {
-        const reResolved = await resolveReturnTo(record.returnTo, { botStatePath: deps.botStatePath, env: deps.env, home: deps.home })
-        if (reResolved.sessionId !== '') {
-          dispatcher = reResolved.sessionId
-          authoritative = true
-          if (reResolved.botId !== undefined) botId = reResolved.botId
-        }
-      } catch {
-        // ignore re-resolve failure
-      }
-    }
-    if (dispatcher === '' || dispatcher === sessionId) {
-      await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
-      return 'closed'
-    }
-    if (!authoritative && dispatching.botKnown) {
-      // deadline 的目的是叫人介入：投给死会话既没人读、又会把它叫醒（D7）。不投、不关 watch，计次。
-      const attempts = attemptsOf(entry)
-      if (attempts >= maxAttempts) {
-        log(`the deadline escalation for ${sessionId} kept having no authoritative target; giving up (dispatcher-gone).`)
-        await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
-        return 'closed'
-      }
-      log(`the deadline escalation for ${sessionId} cannot be addressed: ${botLabelOf(botId, dispatching.botName)}'s current Session is unknown; the watch stays pending (${attempts + 1}/${maxAttempts}).`)
-      attemptLedger.set(entry.receiptId, attempts + 1)
-      try {
-        await mutateOutbox(
-          outboxPath,
-          entries =>
-            entries.map(item =>
-              item.receiptId === entry.receiptId && item.status === 'pending'
-                ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
-                : item,
-            ),
-          now(),
-        )
-        attemptLedger.delete(entry.receiptId)
-      } catch (writeError) {
-        log(`the receipt outbox could not record the deadline check for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
-      }
-      return 'pending'
-    }
-    let target = await resolveQuietly(controller, dispatcher)
-    if (target === undefined || target.error !== undefined || target.agent === undefined) {
-      await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'dispatcher-gone' })
-      return 'closed'
-    }
-    const overdueMinutes = Math.max(0, Math.round((now() - dueAt) / 60_000))
-    const text = `[Dispatch deadline · ${typeof record.title === 'string' && record.title !== '' ? record.title : '(untitled)'}] session ${sessionId} · due ${stamp(dueAt)} (${overdueMinutes} min overdue)\nNo terminal receipt yet. 超时请人介入：read_session_transcript 看它卡在哪，或手动收口。`
-    try {
-      await controller.prompt(
-        { requestId: randomUUID(), sessionId: dispatcher, mode: 'queue', content: [{ type: 'text', text }] },
-        AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
-      )
-    } catch (error) {
-      log(`the deadline escalation for ${sessionId} did not go through (${reasonOf(error)}); it will retry with backoff.`)
-      const attempts = attemptsOf(entry)
-      if (attempts >= maxAttempts) {
-        log(`the deadline escalation for ${sessionId} was retried ${attempts} times without going through; giving up (max-attempts).`)
-        await closeWatch(sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'max-attempts' })
-        return 'closed'
-      }
-      attemptLedger.set(entry.receiptId, attempts + 1)
-      try {
-        await mutateOutbox(
-          outboxPath,
-          entries =>
-            entries.map(item =>
-              item.receiptId === entry.receiptId && item.status === 'pending'
-                ? { ...item, attempts: Math.max(item.attempts, attempts + 1), lastAttemptAt: now() }
-                : item,
-            ),
-          now(),
-        )
-        attemptLedger.delete(entry.receiptId)
-      } catch (writeError) {
-        log(`the receipt outbox could not record the deadline retry for ${sessionId} (${reasonOf(writeError)}); the attempt count is kept in memory.`)
-      }
-      return 'pending'
-    }
-    log(`deadline escalation for ${sessionId} delivered to the dispatching Session ${dispatcher}.`)
-    try {
-      await mutateOutbox(
-        outboxPath,
-        entries =>
-          entries.map(item =>
-            item.receiptId === entry.receiptId && item.status === 'pending'
-              ? { ...item, status: 'delivered', closedAt: now(), deliveredTo: dispatcher, deadline: { ...(item.deadline ?? { dueAt, intervalMs: deadlineCheckMs }), escalated: true } }
-              : item,
-          ),
-        now(),
-      )
-    } catch (error) {
-      log(`the deadline watch for ${sessionId} could not be marked escalated on the receipt outbox (${reasonOf(error)}).`)
-    }
-    return 'escalated'
-  }
 
   /** 记废：当场写入一条 abandoned 收口账（不进静默窗口、不投递），同时把这一单还挂着的旧账顶掉。 */
   async function writeClosedReceipt(
@@ -3481,9 +3058,8 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /**
    * 把盘上还欠着的回执再试一遍：宿主启动时一次（`installDispatchNotify` 挂完监听就调），
    * 以及重试定时器到点。同一单只认最新那条；欠太多次的按 `maxAttempts` 认输并收口。
-   * 每次仍欠着就再排一个定时器 —— 「还欠着」现在有三类：回执账上的 pending、deadline watch、
-   * 台账上还没有终态的派单（进度扫描的候选）；三类全空才摘掉，任一类在场就续排（见 `armFromOutbox`）。
-   * 进度扫描也挂在这条 lane 上：到 `nextScanAt` 就先扫一遍，再重排。
+   * 每次仍欠着就再排一个定时器 —— 「还欠着」现在有两类：回执账上的 pending、
+   * 台账上还没有终态的派单（进度扫描的候选）；两类全空才摘掉，任一类在场就续排（见 `armFromOutbox`）。
    */
   async function reconcileOnce(): Promise<ReconcileReport> {
     const report: ReconcileReport = { pending: 0, delivered: 0, closed: 0, abandoned: 0 }
@@ -3508,7 +3084,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
     for (const receiptId of [...attemptLedger.keys()]) {
       if (!owing.has(receiptId)) attemptLedger.delete(receiptId)
     }
-    // 同一单只投最新的一条（看账时刻更晚，其次入账时刻更晚）——只看 receipt，别把 deadline watch 也卷进来。
+    // 同一单只投最新的一条（看账时刻更晚，其次入账时刻更晚）——只看 receipt。
     // 结局账的 headSeq 就是它自己的收口时刻（与完成账不同单位），tie-break 只比同单位的 createdAt。
     const receipts = owed.filter(entry => kindOf(entry) === 'receipt')
     const newest = new Map<string, ReceiptEntry>()
@@ -3563,18 +3139,6 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
         } catch (error) {
           log(`the receipt outbox could not record retry ${next} for ${sessionId} (${reasonOf(error)}); the attempt count is kept in memory.`)
         }
-      }
-    }
-    // deadline watch 分支：每次到点只读检查；到期未收口才升级叫人。
-    for (const entry of pendingDeadlines(owed)) {
-      try {
-        const outcome = await checkDeadline(entry)
-        if (outcome === 'escalated') report.delivered += 1
-        else if (outcome === 'closed') report.closed += 1
-        else report.pending += 1
-      } catch (error) {
-        log(`the deadline watch for ${entry.sessionId} could not be checked (${reasonOf(error)}).`)
-        report.pending += 1
       }
     }
     await armFromOutbox()
@@ -3689,7 +3253,7 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
  */
 export function installDispatchNotify(
   ctx: HostCtx,
-  opts: Pick<NotifierDeps, 'quietMs' | 'ledger' | 'botStatePath' | 'progressConfigPath' | 'progressStatePath'> = {},
+  opts: Pick<NotifierDeps, 'quietMs' | 'ledger' | 'botStatePath'> = {},
 ): DispatchNotifier | undefined {
   const on = ctx?.on
   if (typeof on !== 'function') {

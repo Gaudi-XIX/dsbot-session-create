@@ -5,7 +5,7 @@
 //
 // 依赖注入（design D-1）：React 与 @deepseek-ai/* primitives 不再在模块顶层 require，
 // 而是由 `createClientBundle(deps)` 注入。生产入口 `renderSeat` / `SessionCreateForm` /
-// `ProgressConfigForm` 走惰性包装，首次调用才 `require` 宿主外部依赖；测试入口直接用
+// 生产入口走惰性包装，首次调用才 `require` 宿主外部依赖；测试入口直接用
 // `createClientBundle(stubDeps)` 注入 stub，从而在没有 node_modules 的仓里也能 import 源码、
 // 断言渲染与「只发脏字段」。
 import type {
@@ -16,12 +16,7 @@ import type {
   PanelSnapshot,
   SourceName,
 } from './types'
-import type {
-  ProgressFieldName,
-  ProgressFieldView,
-  ProgressPatch,
-  ProgressSnapshot,
-} from './types'
+
 
 type ReactLike = {
   createElement: (type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]) => unknown
@@ -39,19 +34,7 @@ export type ClientDeps = {
 }
 
 export const LAUNCH_OPTIONS_ROUTE = '/session-create/launch-options'
-export const PROGRESS_CONFIG_ROUTE = '/session-create/progress-config'
 
-/** 进度阈值 8 键顺序（= src/config.ts 的 PROGRESS_CONFIG_KEYS，测试锁死逐键相等）。 */
-export const PROGRESS_FIELD_ORDER: ProgressFieldName[] = [
-  'scanMinutes',
-  'idleMinutes',
-  'stallMinutes',
-  'inquiryCooldownMinutes',
-  'inquiryMaxPerSession',
-  'summaryCooldownMinutes',
-  'summaryEnabled',
-  'summaryListLimit',
-]
 
 const LABELS: Record<FieldName, string> = {
   model: '模型',
@@ -59,23 +42,12 @@ const LABELS: Record<FieldName, string> = {
   permission: '权限档',
   preset: '预设',
   team_mode: 'Agent 团队',
-  deadlineMinutes: '超时分钟',
   workspace: '工作区',
   folder: '文件夹',
   workDir: '工作会话落点目录',
   title: '标题',
 }
 
-const PROGRESS_LABELS: Record<ProgressFieldName, { label: string; kind: 'number' | 'boolean'; unit?: string; hint?: string }> = {
-  scanMinutes: { label: '扫描节拍', kind: 'number', unit: '分钟', hint: '进度问询多久扫一轮' },
-  idleMinutes: { label: '空闲阈值', kind: 'number', unit: '分钟', hint: '会话空闲多久算「该探询」' },
-  stallMinutes: { label: '在跑停滞阈值', kind: 'number', unit: '分钟', hint: '在跑但事件序号多久没变算「疑似卡住」' },
-  inquiryCooldownMinutes: { label: '探询冷却', kind: 'number', unit: '分钟', hint: '同一会话两次自动探询的最小间隔' },
-  inquiryMaxPerSession: { label: '单会话最多探询', kind: 'number', unit: '次', hint: '同一会话最多自动探询几次' },
-  summaryCooldownMinutes: { label: '汇总冷却', kind: 'number', unit: '分钟', hint: '同一批两条汇总的最小间隔' },
-  summaryEnabled: { label: '启用未收口汇总', kind: 'boolean', hint: '跨档位时是否给派单方发未收口汇总' },
-  summaryListLimit: { label: '汇总列表上限', kind: 'number', unit: '单', hint: '汇总条最多列几单（1–20）' },
-}
 
 const FALLBACK_NOTE = '宿主注册表读不到，用内置值兜底'
 const REORDERED_NOTE = '已整份重排，注释可能丢失'
@@ -166,30 +138,7 @@ export function buildLaunchPatch(draft: FieldPatch): FieldPatch {
   return { ...(draft as FieldPatch) }
 }
 
-/** 进度阈值 8 键字段视图（顺序取 PROGRESS_FIELD_ORDER，恒 8 项）。 */
-export function buildProgressFields(): ProgressFieldView[] {
-  return PROGRESS_FIELD_ORDER.map((name) => {
-    const meta = PROGRESS_LABELS[name]
-    const field: ProgressFieldView = { name, kind: meta.kind, label: meta.label }
-    if (meta.unit !== undefined) field.unit = meta.unit
-    if (meta.hint !== undefined) field.hint = meta.hint
-    return field
-  })
-}
 
-/** 字段当前值：快照 current 缺该键则回落默认（「缺字段回落默认不动」）。 */
-export function progressValueOf(snapshot: ProgressSnapshot, name: ProgressFieldName): number | boolean {
-  const current = snapshot.current?.[name]
-  if (current !== undefined) return current
-  return snapshot.defaults[name]
-}
-
-/** 只发脏字段：进度阈值 draft 原样作为 POST 体（空 draft = 不发）。 */
-export function buildProgressPatch(draft: ProgressPatch): ProgressPatch {
-  return { ...(draft as ProgressPatch) }
-}
-
-// ---------------------------------------------------------------------------
 // 渲染树（纯函数：入参 deps / snapshot / draft / ui，返回元素树；组件只负责维护 hook 状态）
 // ---------------------------------------------------------------------------
 
@@ -316,96 +265,13 @@ export function renderLaunchTree(deps: ClientDeps, snapshot: PanelSnapshot | nul
   )
 }
 
-type ProgressUi = {
-  failed: string
-  saved: boolean
-  saving: boolean
-  stage: (name: ProgressFieldName, value: number | boolean) => void
-  onSave: () => void
-}
 
-export function renderProgressTree(deps: ClientDeps, snapshot: ProgressSnapshot | null, draft: ProgressPatch, ui: ProgressUi): unknown {
-  const { Button, Input } = deps
-  const h = deps.React.createElement
-  if (snapshot === null) {
-    return h('div', { style: S.panel },
-      h('p', { style: S.note, role: 'status' }, '正在读取进度阈值…'),
-      ui.failed === '' ? null : h('p', { style: S.failed, role: 'alert' }, ui.failed),
-    )
-  }
-
-  const fields = Array.isArray(snapshot.fields) && snapshot.fields.length > 0
-    ? snapshot.fields
-    : buildProgressFields()
-
-  const renderField = (field: ProgressFieldView): unknown => {
-    const id = 'dsbot-session-create-progress-' + field.name
-    const value = progressValueOf(snapshot, field.name)
-    const disabled = snapshot.disabled === true || ui.saving
-    const label = field.unit !== undefined && field.unit !== '' ? `${field.label}（${field.unit}）` : field.label
-
-    if (field.kind === 'boolean') {
-      return h('div', { key: field.name, style: S.field },
-        h('div', { style: S.toggleRow },
-          h('label', { style: S.label, htmlFor: id }, label),
-          h('input', {
-            id,
-            type: 'checkbox',
-            checked: value === true,
-            disabled,
-            style: S.checkbox,
-            onChange: (event: { target?: { checked?: boolean } }) => ui.stage(field.name, event?.target?.checked === true),
-          }),
-        ),
-        typeof field.hint === 'string' && field.hint.trim() ? h('p', { style: S.hint }, field.hint) : null,
-      )
-    }
-
-    return h('div', { key: field.name, style: S.field },
-      h('label', { style: S.label, htmlFor: id }, label),
-      h(Input, {
-        id,
-        type: 'number',
-        value: typeof value === 'number' ? String(value) : String(value ?? ''),
-        disabled,
-        onChange: (event: { target?: { value?: string } }) => {
-          const raw = event?.target?.value ?? ''
-          const parsed = Number(raw)
-          ui.stage(field.name, raw === '' || !Number.isFinite(parsed) ? (raw as unknown as number) : parsed)
-        },
-      }),
-      typeof field.hint === 'string' && field.hint.trim() ? h('p', { style: S.hint }, field.hint) : null,
-    )
-  }
-
-  const dirty = Object.keys(draft as ProgressPatch).length > 0
-
-  return h('div', { style: S.panel },
-    snapshot.disabled === true
-      ? h('p', { style: S.reason, role: 'status' }, snapshot.reason ?? 'progress-config.json 无效，进度问询已关闭')
-      : null,
-    h('div', { style: S.panel }, fields.map((field) => renderField(field))),
-    h('div', { style: S.footer },
-      ui.failed === '' ? null : h('p', { style: S.failed, role: 'alert' }, ui.failed),
-      ui.saved ? h('p', { style: S.saved, role: 'status' }, '已保存') : null,
-      h(Button, {
-        variant: 'primary',
-        size: 'sm',
-        disabled: !dirty || ui.saving,
-        onClick: () => { ui.onSave() },
-      }, ui.saving ? '保存中…' : '保存'),
-    ),
-  )
-}
-
-// ---------------------------------------------------------------------------
 // 组件工厂：hooks 维护状态，渲染交给上面的纯函数
 // ---------------------------------------------------------------------------
 
 export type ClientBundle = {
   SessionCreateForm: (props?: unknown) => unknown
   renderSeat: (seat?: { view?: string } | null) => unknown
-  ProgressConfigForm: (props?: unknown) => unknown
 }
 
 export function createClientBundle(deps: ClientDeps): ClientBundle {
@@ -480,64 +346,8 @@ export function createClientBundle(deps: ClientDeps): ClientBundle {
     return h(SessionCreateForm, null)
   }
 
-  function ProgressConfigForm(): unknown {
-    const [snapshot, setSnapshot] = React.useState<ProgressSnapshot | null>(null)
-    const [draft, setDraft] = React.useState<ProgressPatch>({})
-    const [failed, setFailed] = React.useState('')
-    const [saved, setSaved] = React.useState(false)
-    const [saving, setSaving] = React.useState(false)
 
-    React.useEffect(() => {
-      let live = true
-      void (async () => {
-        try {
-          const response = await send(PROGRESS_CONFIG_ROUTE, 'GET') as { ok: boolean; status: number; json: () => Promise<unknown> }
-          const body = await response.json()
-          if (!live) return
-          if (!response.ok) {
-            setFailed(failureOf(response, body))
-            return
-          }
-          setSnapshot(body as ProgressSnapshot)
-        } catch (error) {
-          if (live) setFailed(messageOf(error))
-        }
-      })()
-      return () => { live = false }
-    }, [])
-
-    const stage = (name: ProgressFieldName, value: number | boolean): void => {
-      setDraft((previous) => ({ ...(previous as ProgressPatch), [name]: value }))
-      setSaved(false)
-    }
-
-    const save = async (): Promise<void> => {
-      const patch = buildProgressPatch(draft)
-      if (Object.keys(patch).length === 0) return
-      setSaving(true)
-      setFailed('')
-      setSaved(false)
-      try {
-        const response = await send(PROGRESS_CONFIG_ROUTE, 'POST', patch) as { ok: boolean; status: number; json: () => Promise<unknown> }
-        const body = await response.json()
-        if (!response.ok) {
-          setFailed(failureOf(response, body))
-          return
-        }
-        setSnapshot(body as ProgressSnapshot)
-        setDraft({})
-        setSaved(true)
-      } catch (error) {
-        setFailed(messageOf(error))
-      } finally {
-        setSaving(false)
-      }
-    }
-
-    return renderProgressTree(deps, snapshot, draft, { failed, saved, saving, stage, onSave: () => { void save() } })
-  }
-
-  return { SessionCreateForm, renderSeat, ProgressConfigForm }
+  return { SessionCreateForm, renderSeat }
 }
 
 // ---------------------------------------------------------------------------
@@ -567,8 +377,4 @@ export function SessionCreateForm(): unknown {
 /** 槽位组件导出（client/index.ts 按此名 import）。 */
 export function renderSeat(seat?: { view?: string } | null): unknown {
   return defaultBundle().renderSeat(seat)
-}
-
-export function ProgressConfigForm(): unknown {
-  return defaultBundle().ProgressConfigForm()
 }

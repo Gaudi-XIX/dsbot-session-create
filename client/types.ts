@@ -7,7 +7,6 @@ export type FieldName =
   | 'permission'
   | 'preset'
   | 'team_mode'
-  | 'deadlineMinutes'
   | 'workspace'
   | 'folder'
   | 'workDir'
@@ -53,7 +52,6 @@ export type LaunchView = {
   permission: string
   preset: string
   team_mode: boolean
-  deadlineMinutes: number | ''
   workspace: string
   folder: string
   workDir: string
@@ -80,49 +78,3 @@ export type FieldPatch = Partial<Record<EditableFieldName, string | number | boo
 
 /** 非 200 的响应体。 */
 export type ErrorBody = { error: string }
-
-// ---------------------------------------------------------------------------
-// 进度问询阈值（独立文件 progress-config.json，8 键）——客户端契约。
-//
-// 浏览器半边拿不到 node 半 `src/config.ts` 的 `PROGRESS_CONFIG_KEYS`，故 8 键在此
-// 独立声明；`test/client-bundle.test.ts` 从 `../src/config` import 真值并逐键断言相等，
-// 把两份拷贝锁死（单一事实源仍在 src/config.ts，漂移即红）。
-// ---------------------------------------------------------------------------
-
-export type ProgressFieldName =
-  | 'scanMinutes'
-  | 'idleMinutes'
-  | 'stallMinutes'
-  | 'inquiryCooldownMinutes'
-  | 'inquiryMaxPerSession'
-  | 'summaryCooldownMinutes'
-  | 'summaryEnabled'
-  | 'summaryListLimit'
-
-/** 快照里解析出的当前值；缺键 = 文件没写这一项，界面回落默认且不计入脏字段。 */
-export type ProgressValues = Partial<Record<ProgressFieldName, number | boolean>>
-
-/** 8 键默认值（= src/config.ts 的 DEFAULT_PROGRESS_CONFIG）。 */
-export type ProgressDefaults = Record<ProgressFieldName, number | boolean>
-
-export type ProgressFieldView = {
-  name: ProgressFieldName
-  kind: 'number' | 'boolean'
-  label: string
-  unit?: string
-  hint?: string
-}
-
-/** 进度阈值快照：一份 GET 回包。 */
-export type ProgressSnapshot = {
-  current: ProgressValues
-  defaults: ProgressDefaults
-  /** 可选：宿主下发的字段元数据；缺省时客户端按内置 8 键定义生成。 */
-  fields?: ProgressFieldView[]
-  /** 文件整份无效时置 true（未知键/错类型 → 关掉进度问询）。 */
-  disabled?: boolean
-  reason?: string
-}
-
-/** POST 体：8 个阈值的可选子集（只含脏字段）。 */
-export type ProgressPatch = Partial<Record<ProgressFieldName, number | boolean>>

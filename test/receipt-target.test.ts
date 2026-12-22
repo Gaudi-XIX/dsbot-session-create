@@ -21,7 +21,6 @@ import {
   type HostCtx,
 } from '../src/core'
 import {
-  enqueueDeadline,
   enqueueEntry,
   readOutbox,
   receiptIdOf,
@@ -92,19 +91,6 @@ function receiptEntry(overrides: Partial<ReceiptEntry> = {}): ReceiptEntry {
   }
 }
 
-function deadlineEntry(overrides: Partial<ReceiptEntry> = {}): ReceiptEntry {
-  return enqueueDeadline([], {
-    sessionId: 'sess-1',
-    dispatcherSessionId: 'chief-1',
-    mark: '',
-    endTime: 1_940_000,
-    status: 'pending',
-    attempts: 0,
-    createdAt: 1_900_000,
-    deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
-    ...overrides,
-  })[0]
-}
 
 function harness(name: string, scenario: Scenario = {}) {
   const ledgerPath = ledgerFor(name)
@@ -354,51 +340,6 @@ describe('四态投递：权威结清与 ghost 挂账', () => {
   })
 })
 
-describe('deadline：与回执同源、权威才升级', () => {
-  test('deadline：派单方会话轮换 → 升级投给 Bot 当前会话，记 escalated 与 deliveredTo', async () => {
-    const name = 'deadline-rotated'
-    const h = harness(name, { botStatePath: statePathFor('deadline-rotated') })
-    writeState(statePathFor('deadline-rotated'), { 'bot-a': { name: '设计', sessionId: 'chief-new' } })
-    await seed(h.ledgerPath, { dispatcherSessionId: 'chief-old', dispatcherBotId: 'bot-a' })
-    await writeOutbox(h.outboxPath, [deadlineEntry({ dispatcherSessionId: 'chief-old', dispatcherBotId: 'bot-a' })])
-
-    const report = await h.notifier.reconcile()
-    expect(report.delivered).toBe(1)
-    expect(h.prompts).toHaveLength(1)
-    expect(h.prompts[0].sessionId).toBe('chief-new')
-    expect(promptText(h.prompts[0])).toContain('超时请人介入')
-    const entry = (await readOutbox(h.outboxPath))[0]
-    expect(entry.status).toBe('delivered')
-    expect(entry.deadline?.escalated).toBe(true)
-    expect(entry.deliveredTo).toBe('chief-new')
-  })
-
-  test('deadline：Bot 已不存在 → 一次都不投，计次到上限后以 dispatcher-gone 关账', async () => {
-    const name = 'deadline-ghost'
-    const h = harness(name, { maxAttempts: 2, botStatePath: statePathFor('deadline-ghost') })
-    writeState(statePathFor('deadline-ghost'), { 'bot-other': { name: '治理', sessionId: 'chief-other' } })
-    await seed(h.ledgerPath, { dispatcherSessionId: 'chief-1', dispatcherBotId: 'bot-gone' })
-    await writeOutbox(h.outboxPath, [deadlineEntry({ dispatcherBotId: 'bot-gone' })])
-
-    const first = await h.notifier.reconcile()
-    expect(first.pending).toBe(1)
-    expect(h.prompts).toHaveLength(0)
-    expect((await readOutbox(h.outboxPath))[0].status).toBe('pending')
-    expect((await readOutbox(h.outboxPath))[0].attempts).toBe(1)
-
-    const second = await h.notifier.reconcile()
-    expect(second.pending).toBe(1)
-    expect((await readOutbox(h.outboxPath))[0].attempts).toBe(2)
-    expect(h.prompts).toHaveLength(0)
-
-    const third = await h.notifier.reconcile()
-    expect(third.closed).toBe(1)
-    const entry = (await readOutbox(h.outboxPath))[0]
-    expect(entry.status).toBe('abandoned')
-    expect(entry.abandonedReason).toBe('dispatcher-gone')
-    expect(h.logs.some(text => text.includes('kept having no authoritative target'))).toBe(true)
-  })
-})
 
 describe('目标不 idle：派活方在跑也照投（既有行为）', () => {
   test('派活方会话在宿主报 running → 仍按 queue 投递并结清', async () => {
@@ -435,7 +376,7 @@ describe('老账回归：没有 bot 字段且反查不命中', () => {
   })
 })
 
-describe('派单期记账：Bot 身份写进台账与 deadline 条目', () => {
+describe('派单期记账：Bot 身份写进台账', () => {
   const ctx = {
     sessionController: {
       async create() {
@@ -463,23 +404,21 @@ describe('派单期记账：Bot 身份写进台账与 deadline 条目', () => {
     }
   }
 
-  test('派单期记账：state.json 命中时台账行与 deadline 条目都写 dispatcherBotId', async () => {
+  test('派单期记账：state.json 命中时台账行写 dispatcherBotId', async () => {
     const name = 'accounting-hit'
     const statePath = statePathFor(name)
     writeState(statePath, { 'bot-dev': { name: '开发', sessionId: 'chief-1' } })
     const opts = optionsFor(name, statePath)
-    const result = await createSessionIn(ctx, { title: '复核单', prompt: '跑一下第三章', workspace: 'ws-1', deadlineMinutes: 10 }, opts)
+    const result = await createSessionIn(ctx, { title: '复核单', prompt: '跑一下第三章', workspace: 'ws-1' }, opts)
     expect(result.sessionId).toBe('sess-new')
     const line = (await readLedger(opts.ledger)).find(record => record.sessionId === 'sess-new')
     expect(line?.dispatcherBotId).toBe('bot-dev')
-    const watch = (await readOutbox(outboxFor(name))).find(entry => entry.kind === 'deadline')
-    expect(watch?.dispatcherBotId).toBe('bot-dev')
   })
 
   test('派单期记账：state.json 不存在时派单照常成功，台账行不写该键', async () => {
     const name = 'accounting-miss'
     const opts = optionsFor(name, statePathFor(name))
-    const result = await createSessionIn(ctx, { title: '复核单', prompt: '跑一下第三章', workspace: 'ws-1', deadlineMinutes: 10 }, opts)
+    const result = await createSessionIn(ctx, { title: '复核单', prompt: '跑一下第三章', workspace: 'ws-1' }, opts)
     expect(result.sessionId).toBe('sess-new')
     const line = (await readLedger(opts.ledger)).find(record => record.sessionId === 'sess-new')
     expect(line).toBeDefined()

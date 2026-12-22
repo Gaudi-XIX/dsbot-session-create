@@ -1,8 +1,8 @@
 // 设置面板（宿主半边）：把「新会话的默认启动参数」做成一张能整份改的表单。
 //
 // 表单本体在客户端半边（client/，挂在插件详情页的两个 slots 上），本文件只提供两条端点：
-//   GET  /session-create/launch-options  → PanelSnapshot（当前值 + 模板初值 + 10 行字段视图 + 候选 + sources）
-//   POST /session-create/launch-options  → 收 9 个可改字段的可选子集，写盘后回读校验，回同一份快照
+//   GET  /session-create/launch-options  → PanelSnapshot（当前值 + 模板初值 + 9 行字段视图 + 候选 + sources）
+//   POST /session-create/launch-options  → 收 8 个可改字段的可选子集，写盘后回读校验，回同一份快照
 // 同级路径上的旧 HTML 页面已移除（design D-5）：配置入口只有插件详情页一处。
 //
 // 为什么 GET 与 POST 是**一条** register 而不是两条：宿主 WebServer 的「重复 (kind, path)
@@ -40,14 +40,13 @@ export const FALLBACK_PERMISSION = 'danger-full-access'
 // 「未分组」不是魔法值：workspace 写空串，位置取 folder 那一列（design C-2）。
 export const UNGROUPED_LABEL = '未分组'
 
-// 表单能改的 9 个字段，顺序即快照里 fields 的顺序（第 10 行 title 只读，由 buildFields 追加）。
+// 表单能改的 8 个字段，顺序即快照里 fields 的顺序（第 9 行 title 只读，由 buildFields 追加）。
 export const EDITABLE_FIELDS = [
   'model',
   'effort',
   'permission',
   'preset',
   'team_mode',
-  'deadlineMinutes',
   'workspace',
   'folder',
   'workDir',
@@ -90,7 +89,7 @@ export type PanelSnapshot = {
   current: LaunchConfig
   /** 首次生成模板时各字段会写什么（宿主「新建会话」的当前默认；与实际落盘无关时也不写盘）。 */
   template: LaunchConfig
-  /** 10 行：9 个可改字段 + 只读的 title。 */
+  /** 9 行：8 个可改字段 + 只读的 title。 */
   fields: FieldView[]
   candidates: CandidateSet
   /** 逐字段标注候选是宿主给的还是内置兜底。 */
@@ -410,15 +409,6 @@ function buildFields(
       hint: template.team_mode ? '宿主当前默认：开' : '宿主当前默认：关',
     },
     {
-      name: 'deadlineMinutes',
-      kind: 'number',
-      editable: true,
-      value: current.deadlineMinutes,
-      hint: template.deadlineMinutes === ''
-        ? '空＝按台账历史自动估'
-        : `宿主当前默认：${template.deadlineMinutes}`,
-    },
-    {
       name: 'workspace',
       kind: 'select',
       editable: true,
@@ -479,7 +469,6 @@ async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } =
     permission: permissionState.source,
     preset: presetState.source,
     team_mode: 'host',
-    deadlineMinutes: 'host',
     workspace: workspaceState.source,
     // folder 是纯文本框：它不查任何宿主注册表，所以永远是 host（工作区注册表缺失只影响 workspace 那一列）。
     folder: 'host',
@@ -604,7 +593,7 @@ function writeAtomic(path: string, text: string): void {
 }
 
 // 请求体 → 字段子集。所有 400 面都在这里：未知字段、错类型、未知 preset、未知 workspace、
-// deadlineMinutes 非正有限数、folder 不是已存在目录——一律在写盘之前拒绝，一个字节都不写。
+// folder 不是已存在目录——一律在写盘之前拒绝，一个字节都不写。
 async function readPatch(host: PanelHostCtx, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const unknownKeys = Object.keys(body).filter(key => !(EDITABLE_FIELDS as readonly string[]).includes(key))
   if (unknownKeys.length > 0) {
@@ -619,17 +608,6 @@ async function readPatch(host: PanelHostCtx, body: Record<string, unknown>): Pro
     const value = body[field]
     if (field === 'team_mode') {
       if (typeof value !== 'boolean') throw new SessionCreateError('config-invalid', 'launch-options.json: team_mode 必须是布尔值')
-      patch[field] = value
-      continue
-    }
-    if (field === 'deadlineMinutes') {
-      if (value === '') {
-        patch[field] = ''
-        continue
-      }
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-        throw new SessionCreateError('config-invalid', 'launch-options.json: deadlineMinutes 必须是空串或正有限数')
-      }
       patch[field] = value
       continue
     }

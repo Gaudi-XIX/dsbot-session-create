@@ -5,17 +5,11 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   createClientBundle,
-  buildProgressFields,
-  progressValueOf,
-  buildProgressPatch,
   buildLaunchPatch,
-  renderProgressTree,
   renderLaunchTree,
-  PROGRESS_FIELD_ORDER,
   type ClientDeps,
 } from '../client/config-form'
-import { PROGRESS_CONFIG_KEYS, DEFAULT_PROGRESS_CONFIG } from '../src/config'
-import type { PanelSnapshot, ProgressSnapshot } from '../client/types'
+import type { PanelSnapshot } from '../client/types'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const bundlePath = join(here, '..', 'dist', 'client.js')
@@ -218,15 +212,14 @@ function collectIds(node: unknown, out: string[]): void {
 }
 
 const launchSnapshot: PanelSnapshot = {
-  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '', workDir: '' },
-  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, deadlineMinutes: '', workspace: '', folder: '', workDir: '' },
+  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, workspace: '', folder: '', workDir: '' },
+  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, workspace: '', folder: '', workDir: '' },
   fields: [
     { name: 'model', kind: 'text', editable: true, value: '' },
     { name: 'effort', kind: 'text', editable: true, value: '' },
     { name: 'permission', kind: 'select', editable: true, value: 'danger-full-access', options: [{ value: 'danger-full-access', label: 'danger-full-access' }] },
     { name: 'preset', kind: 'select', editable: true, value: 'auto', options: [{ value: 'auto', label: 'auto' }] },
     { name: 'team_mode', kind: 'boolean', editable: true, value: false },
-    { name: 'deadlineMinutes', kind: 'number', editable: true, value: '' },
     { name: 'workspace', kind: 'select', editable: true, value: '', options: [{ value: '', label: '未分组' }] },
     { name: 'folder', kind: 'text', editable: true, value: '' },
     { name: 'workDir', kind: 'text', editable: true, value: '' },
@@ -241,51 +234,18 @@ const launchSnapshot: PanelSnapshot = {
   },
   sources: {
     model: 'fallback', effort: 'fallback', permission: 'fallback', preset: 'fallback',
-    team_mode: 'host', deadlineMinutes: 'host', workspace: 'fallback', folder: 'host', workDir: 'host',
+    team_mode: 'host', workspace: 'fallback', folder: 'host', workDir: 'host',
   },
   failures: [],
 }
 
 describe('注入式 stub：表单渲染与只发脏字段', () => {
-  test('进度表单键集与 PROGRESS_CONFIG_KEYS 逐键对齐，恒 8 项、顺序一致', () => {
-    expect(PROGRESS_FIELD_ORDER).toEqual([...PROGRESS_CONFIG_KEYS])
-    const names = buildProgressFields().map((field) => field.name)
-    expect(names).toEqual([...PROGRESS_CONFIG_KEYS])
-    expect(names.length).toBe(8)
-    const kinds = buildProgressFields().map((field) => field.kind)
-    expect(kinds.filter((kind) => kind === 'boolean').length).toBe(1)
-    expect(kinds.filter((kind) => kind === 'number').length).toBe(7)
-  })
-
-  test('进度阈值缺字段回落默认不动，且不计入脏字段', () => {
-    const snapshot: ProgressSnapshot = { current: {}, defaults: DEFAULT_PROGRESS_CONFIG }
-    expect(progressValueOf(snapshot, 'scanMinutes')).toBe(DEFAULT_PROGRESS_CONFIG.scanMinutes)
-    expect(progressValueOf(snapshot, 'summaryEnabled')).toBe(DEFAULT_PROGRESS_CONFIG.summaryEnabled)
-    // current 有值时以 current 为准
-    expect(progressValueOf({ current: { scanMinutes: 99 }, defaults: DEFAULT_PROGRESS_CONFIG }, 'scanMinutes')).toBe(99)
-    // 初始 draft 为空 → 不发任何字段（缺字段回落默认但不动）
-    expect(buildProgressPatch({})).toEqual({})
-  })
-
-  test('只发脏字段：进度阈值 patch 只含已改键', () => {
-    expect(buildProgressPatch({ idleMinutes: 45 })).toEqual({ idleMinutes: 45 })
-    expect(buildProgressPatch({ idleMinutes: 45, summaryEnabled: false })).toEqual({ idleMinutes: 45, summaryEnabled: false })
-  })
 
   test('只发脏字段：launch patch 只含已改键', () => {
     expect(buildLaunchPatch({ model: 'p/m' })).toEqual({ model: 'p/m' })
     expect(buildLaunchPatch({})).toEqual({})
   })
 
-  test('渲染：进度表单 8 个字段节点，id 逐键对应 PROGRESS_CONFIG_KEYS', () => {
-    const snapshot: ProgressSnapshot = { current: {}, defaults: DEFAULT_PROGRESS_CONFIG }
-    const tree = renderProgressTree(injectStubDeps(), snapshot, {}, { failed: '', saved: false, saving: false, stage: () => {}, onSave: () => {} })
-    const ids: string[] = []
-    collectIds(tree, ids)
-    const prefix = 'dsbot-session-create-progress-'
-    const names = ids.filter((id) => id.startsWith(prefix)).map((id) => id.slice(prefix.length))
-    expect(names).toEqual([...PROGRESS_CONFIG_KEYS])
-  })
 
   test('渲染：launch 表单 9 个字段节点（8 可改 + 只读 title）', () => {
     const tree = renderLaunchTree(injectStubDeps(), launchSnapshot, {}, { failed: '', saved: false, reordered: false, saving: false, stage: () => {}, onSave: () => {} })
@@ -293,7 +253,7 @@ describe('注入式 stub：表单渲染与只发脏字段', () => {
     collectIds(tree, ids)
     const prefix = 'dsbot-session-create-'
     const names = ids.filter((id) => id.startsWith(prefix)).map((id) => id.slice(prefix.length))
-    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder', 'workDir', 'title'])
+    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'workspace', 'folder', 'workDir', 'title'])
   })
 
   test('renderSeat：summary 返回 null，detail 与缺省返回非 null；组件可执行不抛', () => {
@@ -301,7 +261,6 @@ describe('注入式 stub：表单渲染与只发脏字段', () => {
     expect(bundle.renderSeat({ view: 'summary' })).toBeNull()
     expect(bundle.renderSeat({ view: 'detail' })).not.toBeNull()
     expect(bundle.renderSeat()).not.toBeNull()
-    expect(bundle.ProgressConfigForm()).not.toBeNull()
     expect(bundle.SessionCreateForm()).not.toBeNull()
   })
 })

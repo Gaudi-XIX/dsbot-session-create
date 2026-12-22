@@ -46,7 +46,7 @@ type Services = {
 }
 
 type Snapshot = {
-  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; deadlineMinutes: number | ''; workspace: string; folder: string; workDir: string }
+  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; workspace: string; folder: string; workDir: string }
   template: { model: string; preset: string; permission: string }
   fields: { name: string; kind: string; editable: boolean; value: unknown; reason?: string; options?: { value: string; label: string }[]; hint?: string }[]
   candidates: {
@@ -160,7 +160,6 @@ function configText(overrides: Record<string, unknown> = {}): string {
     permission: 'danger-full-access',
     preset: 'auto',
     team_mode: false,
-    deadlineMinutes: '',
     workspace: '',
     folder: '',
     workDir: '',
@@ -227,7 +226,7 @@ function fullServices(): Services {
   }
 }
 
-const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'deadlineMinutes', 'workspace', 'folder', 'workDir']
+const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'workspace', 'folder', 'workDir']
 const ALL_FIELDS = [...EDITABLE, 'title']
 
 describe('设置面板路由', () => {
@@ -253,7 +252,7 @@ describe('设置面板路由', () => {
 })
 
 describe('GET /session-create/launch-options', () => {
-  test('返回 10 行字段视图、五组候选与逐字段 sources', async () => {
+  test('返回 9 行字段视图、五组候选与逐字段 sources', async () => {
     const { path } = await tempConfig('get-host')
     await writeFile(path, configText({ model: 'magpie-gateway/group/pool', preset: 'cordis' }), 'utf8')
     const { ctx, routes } = fakeCtx({ services: fullServices() })
@@ -263,8 +262,8 @@ describe('GET /session-create/launch-options', () => {
     expect(reply.headers['content-type']).toContain('application/json')
     const json = JSON.parse(reply.text) as Snapshot
 
-    // AC2.1 字段集恰为 9 个可改字段 ∪ {title}
-    expect(json.fields.length).toBe(10)
+    // AC2.1 字段集恰为 8 个可改字段 ∪ {title}
+    expect(json.fields.length).toBe(9)
     expect(json.fields.map(field => field.name)).toEqual(ALL_FIELDS)
     expect(json.fields.filter(field => field.editable).map(field => field.name)).toEqual(EDITABLE)
     expect(json.current.preset).toBe('cordis')
@@ -410,7 +409,7 @@ describe('GET /session-create/launch-options', () => {
     const json = JSON.parse(reply.text) as Snapshot
     expect(json.sources.model).toBe('fallback')
     expect(json.sources.effort).toBe('fallback')
-    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'deadlineMinutes', 'folder', 'workDir']) {
+    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'folder', 'workDir']) {
       expect(json.sources[name]).toBe('host')
     }
   })
@@ -440,7 +439,6 @@ describe('POST /session-create/launch-options', () => {
       '  "permission": "danger-full-access",',
       '  "preset": "auto",',
       '  "team_mode": false,',
-      '  "deadlineMinutes": "",',
       '  "workspace": "",',
       '  "folder": ""',
       '}',
@@ -452,14 +450,12 @@ describe('POST /session-create/launch-options', () => {
     const reply = await callRoute(routeOf(routes, PANEL_ROUTE), 'POST', {
       preset: 'cordis',
       team_mode: true,
-      deadlineMinutes: 12,
       folder: dir,
     })
     expect(reply.status).toBe(200)
     const json = JSON.parse(reply.text) as Snapshot
     expect(json.current.preset).toBe('cordis')
     expect(json.current.team_mode).toBe(true)
-    expect(json.current.deadlineMinutes).toBe(12)
     expect(json.current.folder).toBe(dir)
     expect(json.reordered).toBeUndefined()
 
@@ -478,7 +474,6 @@ describe('POST /session-create/launch-options', () => {
       permission: 'danger-full-access',
       preset: 'cordis',
       team_mode: true,
-      deadlineMinutes: 12,
       workspace: '',
       folder: dir,
       workDir: '',
@@ -523,7 +518,7 @@ describe('POST /session-create/launch-options', () => {
 
   test('找不到唯一命中行时整份重排，并在响应里明示 reordered', async () => {
     const { path } = await tempConfig('post-reorder')
-    await writeFile(path, '{"model":"","effort":"","permission":"danger-full-access","preset":"auto","team_mode":false,"deadlineMinutes":"","workspace":"","folder":""}', 'utf8')
+    await writeFile(path, '{"model":"","effort":"","permission":"danger-full-access","preset":"auto","team_mode":false,"workspace":"","folder":""}', 'utf8')
     const { ctx, routes } = fakeCtx({ services: fullServices() })
     installPanel(ctx)
     const reply = await callRoute(routeOf(routes, PANEL_ROUTE), 'POST', { preset: 'cordis' })
@@ -550,7 +545,6 @@ describe('POST /session-create/launch-options', () => {
       { body: { preset: 'nope' }, hint: '未知的 preset' },
       { body: { workspace: 'ws-missing' }, hint: '未知的 workspace' },
       { body: { workDir: 'no-such-work-dir-9f3a' }, hint: '不是已存在的目录' },
-      { body: { deadlineMinutes: 0 }, hint: 'deadlineMinutes 必须是空串或正有限数' },
       { body: { folder: 'C:\\definitely\\not\\a\\folder' }, hint: '不是已存在的目录' },
       { body: { model: 'not-a-model-ref' }, hint: 'provider/model' },
       { body: '{', hint: '请求体不是合法 JSON' },

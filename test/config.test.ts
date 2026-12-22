@@ -36,7 +36,6 @@ describe('launch-options.json 本地启动配置', () => {
     const text = await readFile(path, 'utf8')
     expect(text.startsWith('//')).toBe(true)
     expect(text).toContain(`"model": ""`)
-    expect(text).toContain(`"deadlineMinutes": ""`)
     expect(text.split('\n').filter(line => line.trimStart().startsWith('//')).length).toBeGreaterThan(3)
   })
 
@@ -65,8 +64,7 @@ describe('launch-options.json 本地启动配置', () => {
       '  "effort": "high",',
       '  "permission": "auto",',
       '  "preset": "ptc",',
-      '  "team_mode": true,',
-      '  "deadlineMinutes": 12',
+      '  "team_mode": true',
       '}',
       '',
     ].join('\n'))
@@ -76,7 +74,6 @@ describe('launch-options.json 本地启动配置', () => {
       permission: 'auto',
       preset: 'ptc',
       team_mode: true,
-      deadlineMinutes: 12,
       workspace: '',
       folder: '',
       workDir: '',
@@ -92,8 +89,7 @@ describe('launch-options.json 本地启动配置', () => {
       '  "effort": "",',
       '  "permission": "danger-full-access",',
       '  "preset": "auto",',
-      '  "team_mode": false,',
-      '  "deadlineMinutes": ""',
+      '  "team_mode": false',
       '}',
       '',
     ].join('\n'))
@@ -109,7 +105,6 @@ describe('launch-options.json 本地启动配置', () => {
       permission: 'danger-full-access',
       preset: 'auto',
       team_mode: false,
-      deadlineMinutes: '',
       workspace: 'ws-1',
       folder: 'C:\\proj',
       workDir: 'C:\\work-session',
@@ -130,7 +125,7 @@ describe('launch-options.json 本地启动配置', () => {
     expect(text).toContain('// workDir: 工作会话落点目录')
   })
 
-  test('未知字段、错类型、坏 model、非正 deadline 一律 config-invalid', async () => {
+  test('未知字段、错类型、坏 model 一律 config-invalid', async () => {
     const dir = await mkdtemp(join(caseRoot, 'invalid-'))
     const path = join(dir, LAUNCH_OPTIONS_FILE)
     const bad = [
@@ -139,9 +134,6 @@ describe('launch-options.json 本地启动配置', () => {
       '{"model":"a"}',
       '{"model":"/a"}',
       '{"model":"a/"}',
-      '{"deadlineMinutes":0}',
-      '{"deadlineMinutes":-1}',
-      '{"deadlineMinutes":"5"}',
       '{"team_mode":"true"}',
       '{"workspace":42}',
       '{"folder":true}',
@@ -176,7 +168,6 @@ describe('launch-options.json 本地启动配置', () => {
     expect(text).toContain('"model": ""')
     expect(text).toContain('"permission": "danger-full-access"')
     expect(text).toContain('"team_mode": false')
-    expect(text).toContain('"deadlineMinutes": ""')
   })
 
   // preset 初值恒为 auto（2026-12-16 定）：模板不再抄宿主 agentPresets.defaultId，
@@ -196,7 +187,6 @@ describe('launch-options.json 本地启动配置', () => {
       permission: 'workspace-write',
       preset: 'auto',
       team_mode: true,
-      deadlineMinutes: '',
       workspace: '',
       folder: '',
       workDir: '',
@@ -214,7 +204,6 @@ describe('launch-options.json 本地启动配置', () => {
       permission: 'workspace-write',
       preset: 'auto',
       team_mode: true,
-      deadlineMinutes: '',
       workspace: '',
       folder: '',
       workDir: '',

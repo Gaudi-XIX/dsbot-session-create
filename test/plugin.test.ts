@@ -124,21 +124,19 @@ describe('插件清单', () => {
   test('create_session 参数齐全且必填项正确', () => {
     const { spec } = load()
     expect(spec.name).toBe('create_session')
-    expect(Object.keys(spec.parameters).sort()).toEqual(['deadlineMinutes', 'effort', 'folder', 'model', 'permission', 'preset', 'prompt', 'requires', 'return_to', 'team_mode', 'title', 'workspace'])
+    expect(Object.keys(spec.parameters).sort()).toEqual(['effort', 'folder', 'model', 'permission', 'preset', 'prompt', 'requires', 'return_to', 'team_mode', 'title', 'workspace'])
     expect(spec.parameters.title.required).toBe(true)
     expect(spec.parameters.prompt.required).toBe(true)
     expect(spec.parameters.workspace.required).toBeUndefined()
     expect(spec.parameters.folder.required).toBeUndefined()
-    expect(spec.parameters.deadlineMinutes.type).toBe('number')
     expect(spec.parameters.team_mode.type).toBe('boolean')
     expect(spec.parameters.effort.type).toBe('string')
   })
 
-  // 负向断言：deadline 兜底已改成插件自管，派活方不再被要求建/删调度任务。
-  // 这两条字符串一旦回到工具说明或工具返回里，说明旧口径回潮，必须变红。
-  test('create_session 的工具说明不再要求派活方自建 schedule', () => {
+  // 负向断言：deadline watch 已移除，工具说明里不许再出现 deadline / schedule 兜底口径。
+  test('create_session 的工具说明不再提 deadline 兜底或 schedule', () => {
     const { spec } = load()
-    expect(spec.description).toContain('The plugin owns a deadline fallback for each dispatch')
+    expect(spec.description).not.toContain('deadline')
     expect(spec.description).not.toContain('schedule_create')
     expect(spec.description).not.toContain('schedule_edit')
     expect(spec.description).not.toContain('RRULE:FREQ=DAILY')

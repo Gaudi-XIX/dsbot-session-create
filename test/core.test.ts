@@ -336,7 +336,6 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
       permission: 'danger-full-access',
       preset: 'auto',
       team_mode: false,
-      deadlineMinutes: '',
       workspace: '',
       folder: '',
       workDir: '',
@@ -762,7 +761,6 @@ describe('会话选项：agent preset 与权限模式', () => {
       permission: 'danger-full-access',
       preset: 'ops-ptc',
       team_mode: false,
-      deadlineMinutes: '',
     }), 'utf8')
     try {
       const { ctx, calls } = fakeCtx({
@@ -1205,7 +1203,6 @@ describe('launch options：配置层的 permission 也过受限档守卫', () =>
       permission,
       preset: 'standard',
       team_mode: false,
-      deadlineMinutes: '',
     }), 'utf8')
     return { dir, path }
   }
@@ -1421,8 +1418,8 @@ describe('return_to 跨 Bot 直投回执', () => {
   })
 })
 
-describe('deadline watch：落账后按建议时长写入 outbox，供重启 reconcile 扫盘重建', () => {
-  test('台账够 5 条样本时自动出 watch；不足 5 条时如实出 note 不出 watch', async () => {
+describe('deadline watch：已移除', () => {
+  test('台账够 5 条样本时派单也不再写 deadline 条目、不再返回 deadlineNote', async () => {
     const previousOutbox = process.env.DSH_SESSION_CREATE_OUTBOX
     const watchOutbox = join(TMP_ROOT, 'core-watch.outbox.json')
     process.env.DSH_SESSION_CREATE_OUTBOX = watchOutbox
@@ -1444,21 +1441,7 @@ describe('deadline watch：落账后按建议时长写入 outbox，供重启 rec
       }
 
       const result = await createSessionIn(resolveServices(fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1' } } }).ctx), { title: '单', prompt: '跑', workspace: 'ws-1' })
-      expect(result.deadlineNote).toContain('internal deadline watch was armed')
-      const entries = await readOutbox(watchOutbox)
-      expect(entries).toHaveLength(1)
-      expect(entries[0].kind).toBe('deadline')
-      expect(entries[0].status).toBe('pending')
-      const record = (await readLedger(TEST_LEDGER)).find(item => item.sessionId === result.sessionId)
-      expect(record).toBeDefined()
-      expect(Math.round((entries[0].deadline!.dueAt - record!.dispatchedAt) / 60_000)).toBe(106)
-      expect(entries[0].deadline?.intervalMs).toBe(60_000)
-
-      // 样本不足：不写 watch，返回里如实说明
-      await rm(watchOutbox, { force: true })
-      await rm(TEST_LEDGER, { force: true })
-      const sparse = await createSessionIn(resolveServices(fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1' } } }).ctx), { title: '单2', prompt: '跑', workspace: 'ws-1' })
-      expect(sparse.deadlineNote).toContain('fewer than 5 completed dispatches')
+      expect((result as { deadlineNote?: string }).deadlineNote).toBeUndefined()
       expect(await readOutbox(watchOutbox)).toHaveLength(0)
     } finally {
       if (previousOutbox === undefined) delete process.env.DSH_SESSION_CREATE_OUTBOX
@@ -1650,7 +1633,6 @@ describe('选档：auto / default / 档名，以及依据回传', () => {
       permission: 'danger-full-access',
       preset: 'cordis',
       team_mode: false,
-      deadlineMinutes: '',
     }), 'utf8')
     try {
       const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }, { id: 'cordis' }] })
