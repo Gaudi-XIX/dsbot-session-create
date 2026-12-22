@@ -29,13 +29,15 @@ function envOf(configPath: string): NodeJS.ProcessEnv {
 }
 
 describe('launch-options.json 本地启动配置', () => {
-  test('首次加载写带整行注释的模板，默认六字段落盘', async () => {
+  test('首次加载写带整行注释的模板，默认字段落盘（含 allowVariableWorkspace=false）', async () => {
     const dir = await mkdtemp(join(caseRoot, 'template-'))
     const path = join(dir, LAUNCH_OPTIONS_FILE)
     expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
     const text = await readFile(path, 'utf8')
     expect(text.startsWith('//')).toBe(true)
     expect(text).toContain(`"model": ""`)
+    expect(text).toContain(`"allowVariableWorkspace": false`)
+    expect(text).toContain('allowVariableWorkspace')
     expect(text.split('\n').filter(line => line.trimStart().startsWith('//')).length).toBeGreaterThan(3)
   })
 
@@ -77,10 +79,11 @@ describe('launch-options.json 本地启动配置', () => {
       workspace: '',
       folder: '',
       workDir: '',
+      allowVariableWorkspace: false,
     })
   })
 
-  test('老配置（只有 6 个键）照旧可读：两个新字段缺省按空串', async () => {
+  test('老配置（只有 6 个键）照旧可读：新增字段缺省（位置空串、allowVariableWorkspace=false）', async () => {
     const dir = await mkdtemp(join(caseRoot, 'legacy-'))
     const path = join(dir, LAUNCH_OPTIONS_FILE)
     await writeFile(path, [
@@ -94,6 +97,38 @@ describe('launch-options.json 本地启动配置', () => {
       '',
     ].join('\n'))
     expect(loadLaunchConfig({ env: envOf(path), log: () => {} })).toEqual(DEFAULT_LAUNCH_CONFIG)
+  })
+
+  test('缺 allowVariableWorkspace 字段时按 false 读（向后兼容）', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'legacy-allow-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    await writeFile(path, JSON.stringify({
+      model: '',
+      effort: '',
+      permission: 'danger-full-access',
+      preset: 'auto',
+      team_mode: false,
+      workspace: '',
+      folder: '',
+      workDir: '',
+    }), 'utf8')
+    expect(loadLaunchConfig({ env: envOf(path), log: () => {} }).allowVariableWorkspace).toBe(false)
+  })
+
+  test('allowVariableWorkspace 可显式写 true/false；错类型 fail-closed', async () => {
+    const dir = await mkdtemp(join(caseRoot, 'allow-'))
+    const path = join(dir, LAUNCH_OPTIONS_FILE)
+    await writeFile(path, JSON.stringify({
+      ...DEFAULT_LAUNCH_CONFIG,
+      allowVariableWorkspace: true,
+    }), 'utf8')
+    expect(loadLaunchConfig({ env: envOf(path), log: () => {} }).allowVariableWorkspace).toBe(true)
+
+    await writeFile(path, JSON.stringify({
+      ...DEFAULT_LAUNCH_CONFIG,
+      allowVariableWorkspace: 'yes',
+    }), 'utf8')
+    expect(() => loadLaunchConfig({ env: envOf(path), log: () => {} })).toThrow(/allowVariableWorkspace 必须是布尔值/)
   })
 
   test('位置三个字段：写字符串即生效，模板里带它们的注释与键', async () => {
@@ -113,6 +148,7 @@ describe('launch-options.json 本地启动配置', () => {
     expect(loaded.workspace).toBe('ws-1')
     expect(loaded.folder).toBe('C:\\proj')
     expect(loaded.workDir).toBe('C:\\work-session')
+    expect(loaded.allowVariableWorkspace).toBe(false)
 
     const fresh = join(dir, 'fresh', LAUNCH_OPTIONS_FILE)
     loadLaunchConfig({ env: envOf(fresh), log: () => {} })
@@ -120,9 +156,11 @@ describe('launch-options.json 本地启动配置', () => {
     expect(text).toContain('"workspace": ""')
     expect(text).toContain('"folder": ""')
     expect(text).toContain('"workDir": ""')
-    expect(text).toContain('// workspace: 空串＝未分组')
-    expect(text).toContain('// folder: 只在 workspace 为空时生效')
+    expect(text).toContain('"allowVariableWorkspace": false')
+    expect(text).toContain('// workspace: 空串＝不指定工作区')
+    expect(text).toContain('// folder: 只在 workspace/workDir 为空时生效')
     expect(text).toContain('// workDir: 工作会话落点目录')
+    expect(text).toContain('allowVariableWorkspace')
   })
 
   test('未知字段、错类型、坏 model 一律 config-invalid', async () => {
@@ -138,6 +176,7 @@ describe('launch-options.json 本地启动配置', () => {
       '{"workspace":42}',
       '{"folder":true}',
       '{"workDir":42}',
+      '{"allowVariableWorkspace":"yes"}',
       '[]',
       '{broken',
     ]
@@ -190,6 +229,7 @@ describe('launch-options.json 本地启动配置', () => {
       workspace: '',
       folder: '',
       workDir: '',
+      allowVariableWorkspace: false,
     })
     const text = await readFile(path, 'utf8')
     expect(text).toContain('"model": "prov-a/grp/pool"')
@@ -207,6 +247,7 @@ describe('launch-options.json 本地启动配置', () => {
       workspace: '',
       folder: '',
       workDir: '',
+      allowVariableWorkspace: false,
     })
   })
 

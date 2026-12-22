@@ -249,7 +249,8 @@ var DEFAULT_LAUNCH_CONFIG = {
   team_mode: false,
   workspace: "",
   folder: "",
-  workDir: ""
+  workDir: "",
+  allowVariableWorkspace: false
 };
 var CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG));
 function hostInitialConfig(host) {
@@ -288,7 +289,8 @@ function renderTemplate(config) {
     team_mode: config.team_mode,
     workspace: config.workspace,
     folder: config.folder,
-    workDir: config.workDir
+    workDir: config.workDir,
+    allowVariableWorkspace: config.allowVariableWorkspace
   }, null, 2);
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -300,11 +302,14 @@ function renderTemplate(config) {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// workspace: 空串＝未分组（会话不加入任何工作区，位置取 folder）；非空＝工作区 id 或精确路径，
-//            会话真正挂入该工作区（出现在项目列表里），folder 不生效。工作区须先手动建好；
+// allowVariableWorkspace: false（默认）＝调用方不能显式传 workspace/folder，只能用本文件默认落点；
+//            true＝允许显式传入，但 folder/workDir 实际落位时必须映射到所属已注册工作区（不建未分组会话）。
+// workspace: 空串＝不指定工作区（位置取 folder/workDir）；非空＝工作区 id 或精确路径，
+//            会话真正挂入该工作区（出现在项目列表里），folder/workDir 不生效。工作区须先手动建好；
 //            要固定到某个工作区（如 work-session），先在 DSH 里创建它。
-// folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
-// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
+// folder: 只在 workspace/workDir 为空时生效；写一个已存在的目录路径，落位时会映射到包含它的已注册工作区。
+// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder；
+//          落位时会映射到包含它的已注册工作区。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -329,6 +334,13 @@ function validateOptionalString(value, field) {
   if (typeof value !== "string")
     throw invalid(`launch-options.json: ${field} 必须是字符串`);
   return value.trim();
+}
+function validateOptionalBoolean(value, field, fallback) {
+  if (value === undefined)
+    return fallback;
+  if (typeof value !== "boolean")
+    throw invalid(`launch-options.json: ${field} 必须是布尔值`);
+  return value;
 }
 function validateLaunchConfig(value) {
   if (!isPlainObject(value))
@@ -359,6 +371,7 @@ function validateLaunchConfig(value) {
   const workspaceValue = validateOptionalString(value.workspace, "workspace");
   const folderValue = validateOptionalString(value.folder, "folder");
   const workDirValue = validateOptionalString(value.workDir, "workDir");
+  const allowVariableWorkspace = validateOptionalBoolean(value.allowVariableWorkspace, "allowVariableWorkspace", false);
   return {
     model,
     effort,
@@ -367,7 +380,8 @@ function validateLaunchConfig(value) {
     team_mode: teamMode,
     workspace: workspaceValue,
     folder: folderValue,
-    workDir: workDirValue
+    workDir: workDirValue,
+    allowVariableWorkspace
   };
 }
 function configPath(options) {
@@ -811,12 +825,62 @@ async function isFolder(path) {
     return false;
   }
 }
+function normalizePathForMatch(input) {
+  let s = input.trim().replace(/[\\\/]+/g, "/");
+  if (s === "/")
+    return "/";
+  if (s.length === 3 && s[1] === ":" && s[2] === "/")
+    return s.toLowerCase();
+  s = s.replace(/\/+$/, "");
+  return s.toLowerCase();
+}
+function isPathInsideOrEqual(parentPath, childPath) {
+  const parent = normalizePathForMatch(parentPath);
+  const child = normalizePathForMatch(childPath);
+  if (child === parent)
+    return true;
+  const prefix = parent.endsWith("/") ? parent : parent + "/";
+  return child.startsWith(prefix);
+}
+function findOwningWorkspace(registry, folderPath) {
+  let entries;
+  try {
+    const listed = registry?.list?.();
+    entries = Array.isArray(listed) ? listed : [];
+  } catch {
+    return;
+  }
+  let best;
+  let bestLen = -1;
+  for (const entry of entries) {
+    const wsPath = typeof entry?.path === "string" ? entry.path.trim() : "";
+    if (wsPath === "")
+      continue;
+    if (!isPathInsideOrEqual(wsPath, folderPath))
+      continue;
+    const normalized = normalizePathForMatch(wsPath);
+    if (normalized.length > bestLen) {
+      best = entry;
+      bestLen = normalized.length;
+    }
+  }
+  return best;
+}
 async function resolvePlacement(ctx, folder, workspace) {
   if (folder !== undefined) {
     if (!await isFolder(folder)) {
       throw new SessionCreateError("folder-missing", `"${folder}" is not an existing folder; no Session was made.`);
     }
-    return { placement: { cwd: folder }, text: `folder ${folder}` };
+    const owner = findOwningWorkspace(ctx.workspaceRegistry, folder);
+    if (!owner) {
+      throw new SessionCreateError("folder-outside-workspace", `"${folder}" is not inside any registered DSH workspace; no Session was made.`);
+    }
+    const targetId2 = owner.id;
+    if (typeof targetId2 !== "string" || targetId2 === "") {
+      throw new SessionCreateError("folder-outside-workspace", `"${folder}" matched a DSH workspace but that workspace gave no id; no Session was made.`);
+    }
+    const label = owner.title ?? targetId2;
+    return { placement: { workspaceId: targetId2 }, text: `workspace ${label} (mapped from folder ${folder})` };
   }
   const wanted = workspace;
   const registry = ctx.workspaceRegistry;
@@ -1080,6 +1144,9 @@ async function createSessionIn(ctx, args, opts = {}) {
       agentTeams: ctx.agentTeams
     }
   });
+  if (!launchConfig.allowVariableWorkspace && (folder !== undefined || workspace !== undefined)) {
+    throw new SessionCreateError("workspace-override-disabled", "explicit workspace/folder is disabled by allowVariableWorkspace=false; no Session was made.");
+  }
   const merged = mergeLaunchConfig(options, launchConfig);
   const placementWorkspace = options.workspace;
   const placementFolder = options.folder;
@@ -2842,6 +2909,7 @@ var EDITABLE_FIELDS = [
   "permission",
   "preset",
   "team_mode",
+  "allowVariableWorkspace",
   "workspace",
   "folder",
   "workDir"
@@ -3081,26 +3149,33 @@ function buildFields(current, template, candidates, modelState) {
       hint: template.team_mode ? "宿主当前默认：开" : "宿主当前默认：关"
     },
     {
+      name: "allowVariableWorkspace",
+      kind: "boolean",
+      editable: true,
+      value: current.allowVariableWorkspace,
+      hint: current.allowVariableWorkspace ? "开：允许显式传入 workspace/folder；folder/workDir 落位时必须映射到所属已注册工作区（不建未分组会话）" : "关（默认）：禁止显式传入 workspace/folder，只使用本页默认落点"
+    },
+    {
       name: "workspace",
       kind: "select",
       editable: true,
       value: current.workspace,
       options: candidates.workspaces,
-      hint: current.workspace === "" ? "未分组：位置取下面的文件夹" : `工作区 id：${current.workspace}（会话真正挂入该工作区，出现在项目列表里）`
+      hint: current.workspace === "" ? "未指定工作区：位置取下面的 folder/workDir（落位时仍须映射到所属已注册工作区）" : `工作区 id：${current.workspace}（会话真正挂入该工作区，出现在项目列表里）`
     },
     {
       name: "folder",
       kind: "text",
       editable: true,
       value: current.folder,
-      hint: current.workspace === "" ? "工作区选「未分组」时用这个文件夹（须是已存在的目录）" : "工作区非空时本字段不生效"
+      hint: current.workspace === "" ? "workspace/workDir 为空时用这个目录；落位时映射到包含它的已注册工作区（须是已存在目录）" : "workspace 非空时本字段不生效"
     },
     {
       name: "workDir",
       kind: "text",
       editable: true,
       value: current.workDir,
-      hint: current.workDir === "" ? "工作会话落点目录：填一个已存在的目录，所有没显式给位置的工作会话都落到这里（优先于工作区/文件夹）" : `工作会话落点目录：${current.workDir}`
+      hint: current.workDir === "" ? "工作会话落点目录：填一个已存在的目录，没显式给位置的工作会话优先落到这里（落位时映射到所属已注册工作区）" : `工作会话落点目录：${current.workDir}（落位时映射到所属已注册工作区）`
     },
     {
       name: "title",
@@ -3134,6 +3209,7 @@ async function readSnapshot(host, extra = {}) {
     permission: permissionState.source,
     preset: presetState.source,
     team_mode: "host",
+    allowVariableWorkspace: "host",
     workspace: workspaceState.source,
     folder: "host",
     workDir: "host"
@@ -3261,9 +3337,9 @@ async function readPatch(host, body) {
     if (!Object.prototype.hasOwnProperty.call(body, field))
       continue;
     const value = body[field];
-    if (field === "team_mode") {
+    if (field === "team_mode" || field === "allowVariableWorkspace") {
       if (typeof value !== "boolean")
-        throw new SessionCreateError("config-invalid", "launch-options.json: team_mode 必须是布尔值");
+        throw new SessionCreateError("config-invalid", `launch-options.json: ${field} 必须是布尔值`);
       patch[field] = value;
       continue;
     }
@@ -3462,8 +3538,9 @@ var output = {
 };
 var CREATE_DESCRIPTION_BASE = [
   "Start a new Session in a DSH workspace or an existing working folder you name, and deliver one prompt into it.",
-  "Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (any existing folder).",
-  "A `folder` Session joins no DSH workspace, so the user's project list stays as it is; a `workspace` Session shows up under that workspace.",
+  "Give exactly one of `workspace` (a workspace id, or its exact folder path) or `folder` (an existing folder).",
+  "When `launch-options.json` sets `allowVariableWorkspace=false` (default), explicit `workspace`/`folder` is refused and the Session uses only the configured default location; when `true`, explicit locations are allowed but a `folder` is resolved to the registered DSH workspace that contains it (longest path-prefix match, case-insensitive, path-boundary safe) and the Session is attached to that workspace (never ungrouped). If the folder is outside every registered workspace, the call fails.",
+  "Configured `folder`/`workDir` defaults follow the same rule whenever used as the Session location: they must map to an owning registered workspace (no ungrouped Session). Configured `workspace` keeps its original meaning (id or exact path).",
   "Optionally set the Session's agent preset (`preset`) and permission mode (`permission`) before it starts; an omitted `permission` opens the Session at `danger-full-access`.",
   "When `model` is omitted, the Session follows the host's global default model (selected in the DSH GUI). Pin a specific model only by giving `model` as `provider/model`; if an explicit model cannot be resolved, the Session still starts and the difference is reported in `modelNote`. A config file may also supply these launch options; see `launch-options.json`.",
   "The session id is written to a dispatch ledger, so its result can be collected later with read_session_transcript.",
@@ -3571,8 +3648,8 @@ function apply(ctx) {
     parameters: {
       title: { type: "string", required: true, description: "Name of the new Session, as it shows in the user's session list." },
       prompt: { type: "string", required: true, description: "The message delivered into the new Session." },
-      workspace: { type: "string", description: "A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both." },
-      folder: { type: "string", description: "Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both." },
+      workspace: { type: "string", description: "A DSH workspace: its id, or its exact folder path. Give this or `folder`, not both. Refused when launch-options.json allowVariableWorkspace=false (default)." },
+      folder: { type: "string", description: "An existing folder path. When allowVariableWorkspace=true, it is mapped to the registered DSH workspace that contains it (longest path-prefix match) and the Session is attached to that workspace (never ungrouped); if outside every registered workspace the call fails. Refused when allowVariableWorkspace=false (default). Give this or `workspace`, not both." },
       preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created. Three kinds of value: `auto` = do not pick one — use the host's current default preset, falling back to `standard` when the host reports none; `default` = do not pick one and do not read the host default — the Session lands on `standard`; any preset name (`standard`, `minimal`, `ptc`, or one this deployment declares) is checked against the host, and an unknown or broken name is refused with the list of names it has. Omit it and `launch-options.json` decides (`auto` there means the same as omitting). The result carries `presetNote`: one line stating which preset it landed on and why." },
       requires: { type: "array", items: { type: "string" }, description: "Capabilities this card needs from the preset's declared plugins, checked before any Session is created. Three entry forms: a capability label (files / edit / write / search / bash / subagent / workflow / skill / document / cordis / plugins / web / todo / jobs / schedule / present / ask / plan), a package name (`@scope/pkg`, any declared module of that package counts), or a tool name (`read`, `bash`, `cordis_inspect`, `mcp__context7__query-docs`). Missing one entry fails the whole dispatch: no Session is made. MCP tools are mounted at the profile level, not by any preset, so an `mcp__*` entry always fails." },
       permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. The value is applied exactly as given and never rewritten. `read-only` and `workspace-write` also pin approval policy to `never`, so an approval that would otherwise ask is refused outright instead of stalling on a prompt nobody answers. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },

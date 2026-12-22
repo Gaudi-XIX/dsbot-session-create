@@ -2,7 +2,7 @@
 // 这里直接测 src/core.ts 的 createDispatchNotifier（注入假定时器，把 120 秒窗口变成确定的一步），
 // 末尾一段测构建产物 index.js 的接线——那一段跑前要先 `bun run build`（与 plugin.test.ts 同口径）。
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
 
@@ -227,6 +227,11 @@ async function endTurn(notifier: ReturnType<typeof harness>['notifier'], turn: n
 
 beforeAll(async () => {
   await mkdir(TMP_ROOT, { recursive: true })
+  // 末尾「构建产物」那一段会显式传 workspace；给一份开启可变工作区的环境配置。
+  await writeFile(join(TMP_ROOT, 'launch-options.json'), JSON.stringify({
+    model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+    team_mode: false, workspace: '', folder: '', workDir: '', allowVariableWorkspace: true,
+  }), 'utf8')
   // 末尾「构建产物」那一段会调 apply()；启动自检默认延迟 6 秒读真盘并投真会话，这里整段关掉。
   process.env.DSH_AUTORESUME_DISABLE = '1'
 })

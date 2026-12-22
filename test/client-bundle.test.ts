@@ -212,14 +212,15 @@ function collectIds(node: unknown, out: string[]): void {
 }
 
 const launchSnapshot: PanelSnapshot = {
-  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, workspace: '', folder: '', workDir: '' },
-  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, workspace: '', folder: '', workDir: '' },
+  current: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, allowVariableWorkspace: false, workspace: '', folder: '', workDir: '' },
+  template: { model: '', effort: '', permission: 'danger-full-access', preset: 'auto', team_mode: false, allowVariableWorkspace: false, workspace: '', folder: '', workDir: '' },
   fields: [
     { name: 'model', kind: 'text', editable: true, value: '' },
     { name: 'effort', kind: 'text', editable: true, value: '' },
     { name: 'permission', kind: 'select', editable: true, value: 'danger-full-access', options: [{ value: 'danger-full-access', label: 'danger-full-access' }] },
     { name: 'preset', kind: 'select', editable: true, value: 'auto', options: [{ value: 'auto', label: 'auto' }] },
     { name: 'team_mode', kind: 'boolean', editable: true, value: false },
+    { name: 'allowVariableWorkspace', kind: 'boolean', editable: true, value: false },
     { name: 'workspace', kind: 'select', editable: true, value: '', options: [{ value: '', label: '未分组' }] },
     { name: 'folder', kind: 'text', editable: true, value: '' },
     { name: 'workDir', kind: 'text', editable: true, value: '' },
@@ -234,7 +235,7 @@ const launchSnapshot: PanelSnapshot = {
   },
   sources: {
     model: 'fallback', effort: 'fallback', permission: 'fallback', preset: 'fallback',
-    team_mode: 'host', workspace: 'fallback', folder: 'host', workDir: 'host',
+    team_mode: 'host', allowVariableWorkspace: 'host', workspace: 'fallback', folder: 'host', workDir: 'host',
   },
   failures: [],
 }
@@ -247,13 +248,13 @@ describe('注入式 stub：表单渲染与只发脏字段', () => {
   })
 
 
-  test('渲染：launch 表单 9 个字段节点（8 可改 + 只读 title）', () => {
+  test('渲染：launch 表单 10 个字段节点（9 可改 + 只读 title）', () => {
     const tree = renderLaunchTree(injectStubDeps(), launchSnapshot, {}, { failed: '', saved: false, reordered: false, saving: false, stage: () => {}, onSave: () => {} })
     const ids: string[] = []
     collectIds(tree, ids)
     const prefix = 'dsbot-session-create-'
     const names = ids.filter((id) => id.startsWith(prefix)).map((id) => id.slice(prefix.length))
-    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'workspace', 'folder', 'workDir', 'title'])
+    expect(names).toEqual(['model', 'effort', 'permission', 'preset', 'team_mode', 'allowVariableWorkspace', 'workspace', 'folder', 'workDir', 'title'])
   })
 
   test('renderSeat：summary 返回 null，detail 与缺省返回非 null；组件可执行不抛', () => {

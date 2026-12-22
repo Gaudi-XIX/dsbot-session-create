@@ -1,11 +1,11 @@
 // 用假 ctx 跑，不需要宿主：验的是 fail-closed 口径与调用序（文档 §1.2 / §三）。
-import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { TEST_TIMEOUT_MS, uniqueTmpRoot } from './helpers/tmp-root'
 
 setDefaultTimeout(TEST_TIMEOUT_MS)
-import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, trimLedger, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
+import { SessionCreateError, TERMINAL_MARK_INSTRUCTION, appendDispatch, createSessionIn as coreCreateSessionIn, defaultLedgerPath, findOwningWorkspace, messageSessionIn, preflight, readLedger, resolveReturnTo, resolveServices, terminalMarkOf, trimLedger, withTerminalMarkInstruction, type DispatchRecord, type HostCtx, type SessionPage, type WorkspaceEntry } from '../src/core'
 import { LAUNCH_OPTIONS_ENV } from '../src/config'
 import { RECEIPT_OUTBOX_DISABLE_ENV, RECEIPT_OUTBOX_ENV, RECEIPT_OUTBOX_FILE, enqueueDeadline, readOutbox } from '../src/outbox'
 
@@ -162,7 +162,30 @@ function fakeCtx(options: {
       resolveByPath: (path: string) => {
         const entry = options.paths?.[path]
         if (!entry) return undefined
-        return { id: entry.id ?? 'ws-path', title: entry.title ?? 'ws-title', ...entry }
+        return { id: entry.id ?? 'ws-path', title: entry.title ?? 'ws-title', path, ...entry }
+      },
+      list: () => {
+        const fromWorkspaces = Object.entries(options.workspaces ?? {}).map(([id, entry]) => ({
+          id,
+          path: entry.path ?? `F:\\workspaces\\${id}`,
+          title: entry.title ?? id,
+          ...entry,
+        }))
+        const fromPaths = Object.entries(options.paths ?? {}).map(([p, entry]) => ({
+          id: (entry as WorkspaceEntry).id ?? 'ws-path',
+          title: (entry as WorkspaceEntry).title ?? 'ws-title',
+          path: p,
+          ...entry,
+        }))
+        const seen = new Set<string>()
+        const all: WorkspaceEntry[] = []
+        for (const entry of [...fromWorkspaces, ...fromPaths]) {
+          const key = String(entry.id ?? '')
+          if (seen.has(key)) continue
+          seen.add(key)
+          all.push(entry)
+        }
+        return all
       },
       async archiveSession(id: string, o: unknown) {
         calls.archive.push([id, o])
@@ -213,6 +236,7 @@ function fakeCtx(options: {
 // 沙箱只允许在插件目录下写（写系统临时目录会被拒 EPERM），所以临时目录放插件内。
 const TMP_ROOT = uniqueTmpRoot('core')
 const TEST_LEDGER = join(TMP_ROOT, 'core-test-ledger.jsonl')
+const AMBIENT_LAUNCH_OPTIONS = join(TMP_ROOT, 'launch-options.json')
 
 // 台账隔离（2026-10-26 补）：本文件多数用例不显式传 `ledger`，`defaultLedgerPath()` 会回落到
 // `$DSH_HOME/session-create/dispatched-sessions.jsonl` —— 那是用户真实数据目录。此前缺这行，
@@ -224,6 +248,18 @@ async function tempFolder(): Promise<string> {
   await mkdir(TMP_ROOT, { recursive: true })
   return await mkdtemp(join(TMP_ROOT, 'dsc-'))
 }
+
+beforeAll(async () => {
+  await mkdir(TMP_ROOT, { recursive: true })
+  // 默认 allowVariableWorkspace=false；既有用例大量显式传 workspace/folder 来测别的语义，
+  // 这里给它们一份开启可变工作区的环境配置。专测开关行为的用例自己写配置覆盖。
+  await writeFile(AMBIENT_LAUNCH_OPTIONS, JSON.stringify({
+    ...JSON.parse(JSON.stringify({
+      model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+      team_mode: false, workspace: '', folder: '', workDir: '', allowVariableWorkspace: true,
+    })),
+  }), 'utf8')
+})
 
 afterAll(async () => {
   // 自测自清：只删本文件这次运行取的临时根。
@@ -318,11 +354,12 @@ describe('参数校验 fail-closed', () => {
   })
 })
 
-// launch-options.json 里的 workspace/folder 是「这一单没给位置时」的默认值。
-// 定序固定：显式参数 > 配置 workspace > 配置 folder；两个都没给才 no-placement。
+// launch-options.json 里的 workspace/folder/workDir 是「这一单没给位置时」的默认值。
+// 定序固定：显式参数 > 配置 workDir > 配置 workspace > 配置 folder；都没给才 no-placement。
+// 配置 folder/workDir 只要作为会话位置使用，就必须映射到所属已注册工作区（不得生成 ungrouped）。
 describe('位置默认值：配置补位置，显式压过默认', () => {
   const base = { title: 't', prompt: 'p' }
-  const ws = { workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } }
+  const ws = { workspaces: { 'ws-1': { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' } } }
 
   async function withConfig(
     config: Record<string, unknown>,
@@ -339,6 +376,7 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
       workspace: '',
       folder: '',
       workDir: '',
+      allowVariableWorkspace: false,
       ...config,
     }), 'utf8')
     try {
@@ -348,10 +386,10 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
     }
   }
 
-  test('config supplies placement：workspace 优先，workspace 空则用 folder，双空才 no-placement', async () => {
+  test('config supplies placement：workspace 优先，folder/workDir 映射到所属工作区，双空才 no-placement', async () => {
     // 1) 配置 workspace 非空 → 用该工作区
     await withConfig({ workspace: 'ws-1' }, async (path) => {
-      const { ctx, calls } = fakeCtx({ ...ws, workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } })
+      const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' } } })
       const result = await createSessionIn(ctx, base, {
         env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
       })
@@ -359,15 +397,17 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
       expect(result.placement).toContain('投标')
     })
 
-    // 2) 配置 workspace 空、folder 非空 → 用文件夹（这就是「未分组」）
+    // 2) 配置 workspace 空、folder 非空 → 映射到包含它的已注册工作区（不再 ungrouped）
     const folderDir = await tempFolder()
     try {
       await withConfig({ folder: folderDir }, async (path) => {
-        const { ctx, calls } = fakeCtx(ws)
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-f': { id: 'ws-f', title: '文件夹所属', path: folderDir } } })
         const result = await createSessionIn(ctx, base, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
-        expect(calls.create[0]?.cwd).toBe(folderDir)
+        expect(calls.create[0]?.workspaceId).toBe('ws-f')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+        expect(result.placement).toContain('文件夹所属')
         expect(result.placement).toContain(folderDir)
       })
     } finally {
@@ -384,16 +424,22 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
     })
   })
 
-  test('显式位置压过配置：显式 folder + 配置 workspace → 用显式 folder，不炸 two-placements', async () => {
+  test('显式位置压过配置：显式 folder + 配置 workspace（开关开启）→ 用显式 folder 映射到所属工作区', async () => {
     const folderDir = await tempFolder()
     try {
-      await withConfig({ workspace: 'ws-1' }, async (path) => {
-        const { ctx, calls } = fakeCtx(ws)
+      await withConfig({ workspace: 'ws-1', allowVariableWorkspace: true }, async (path) => {
+        const { ctx, calls } = fakeCtx({
+          workspaces: {
+            'ws-1': { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' },
+            'ws-exp': { id: 'ws-exp', title: '显式目录', path: folderDir },
+          },
+        })
         const result = await createSessionIn(ctx, { ...base, folder: folderDir }, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
-        expect(calls.create[0]?.cwd).toBe(folderDir)
-        expect(result.placement).toContain(folderDir)
+        expect(calls.create[0]?.workspaceId).toBe('ws-exp')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+        expect(result.placement).toContain('显式目录')
       })
     } finally {
       await rm(folderDir, { recursive: true, force: true })
@@ -402,11 +448,11 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
 
   // 对称方向：显式 workspace + 配置 folder。合并位那两个守卫缺一个就会在这里炸——
   // 不是拼出 two-placements，而是把配置 folder 也塞进 options。
-  test('显式位置压过配置：显式 workspace + 配置 folder → 用显式 workspace，不炸 two-placements', async () => {
+  test('显式位置压过配置：显式 workspace + 配置 folder（开关开启）→ 用显式 workspace，不炸 two-placements', async () => {
     const folderDir = await tempFolder()
     try {
-      await withConfig({ folder: folderDir }, async (path) => {
-        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } })
+      await withConfig({ folder: folderDir, allowVariableWorkspace: true }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' } } })
         const result = await createSessionIn(ctx, { ...base, workspace: 'ws-1' }, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
@@ -429,32 +475,44 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
   })
 
   // 工作会话落点目录（workDir）：设了就压过配置 workspace/folder，把没显式给位置的工作会话钉到该目录。
-  test('配置 workDir 补位置，且压过配置 workspace/folder', async () => {
+  test('配置 workDir 补位置并映射到所属工作区，且压过配置 workspace/folder', async () => {
     const workDir = await tempFolder()
     try {
       await withConfig({ workDir, workspace: 'ws-1' }, async (path) => {
-        const { ctx, calls } = fakeCtx(ws)
+        const { ctx, calls } = fakeCtx({
+          workspaces: {
+            'ws-1': { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' },
+            'ws-wd': { id: 'ws-wd', title: '落点工作区', path: workDir },
+          },
+        })
         const result = await createSessionIn(ctx, base, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
-        expect(calls.create[0]?.cwd).toBe(workDir)
-        expect(result.placement).toContain(workDir)
+        expect(calls.create[0]?.workspaceId).toBe('ws-wd')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+        expect(result.placement).toContain('落点工作区')
       })
     } finally {
       await rm(workDir, { recursive: true, force: true })
     }
   })
 
-  test('显式 folder 压过配置 workDir', async () => {
+  test('显式 folder 压过配置 workDir（开关开启）→ 映射到所属工作区', async () => {
     const workDir = await tempFolder()
     const explicit = await tempFolder()
     try {
-      await withConfig({ workDir }, async (path) => {
-        const { ctx, calls } = fakeCtx(ws)
+      await withConfig({ workDir, allowVariableWorkspace: true }, async (path) => {
+        const { ctx, calls } = fakeCtx({
+          workspaces: {
+            'ws-wd': { id: 'ws-wd', title: '落点工作区', path: workDir },
+            'ws-ex': { id: 'ws-ex', title: '显式工作区', path: explicit },
+          },
+        })
         await createSessionIn(ctx, { ...base, folder: explicit }, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
-        expect(calls.create[0]?.cwd).toBe(explicit)
+        expect(calls.create[0]?.workspaceId).toBe('ws-ex')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
       })
     } finally {
       await rm(workDir, { recursive: true, force: true })
@@ -505,13 +563,170 @@ describe('端到端：一次派单带自定义参数（end-to-end custom params�
   })
 })
 
-describe('folder 落位', () => {
-  test('存在的目录 → cwd 落位，改名 + 投递', async () => {
+describe('allowVariableWorkspace 开关与 folder→工作区映射', () => {
+  const base = { title: 't', prompt: 'p' }
+
+  async function withConfig(
+    config: Record<string, unknown>,
+    run: (path: string) => Promise<void>,
+  ): Promise<void> {
+    const dir = await tempFolder()
+    const path = join(dir, 'launch-options.json')
+    await writeFile(path, JSON.stringify({
+      model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+      team_mode: false, workspace: '', folder: '', workDir: '',
+      allowVariableWorkspace: false,
+      ...config,
+    }), 'utf8')
+    try {
+      await run(path)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  test('开关关闭（默认）时显式 workspace/folder 被拒，不建会话', async () => {
+    await withConfig({ allowVariableWorkspace: false }, async (path) => {
+      const dir = await tempFolder()
+      try {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标', path: dir } } })
+        const env = { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' }
+        await expect(createSessionIn(ctx, { ...base, folder: dir }, { env }))
+          .rejects.toMatchObject({ code: 'workspace-override-disabled' })
+        await expect(createSessionIn(ctx, { ...base, workspace: 'ws-1' }, { env }))
+          .rejects.toMatchObject({ code: 'workspace-override-disabled' })
+        expect(calls.create).toHaveLength(0)
+        expect(calls.prompt).toHaveLength(0)
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  test('旧配置缺 allowVariableWorkspace 字段时按 false 读（显式位置被拒）', async () => {
+    const dir = await tempFolder()
+    const configPath = join(dir, 'launch-options.json')
+    await writeFile(configPath, JSON.stringify({
+      model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+      team_mode: false, workspace: '', folder: '', workDir: '',
+      // allowVariableWorkspace 故意缺失
+    }), 'utf8')
+    try {
+      const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标', path: dir } } })
+      await expect(createSessionIn(ctx, { ...base, workspace: 'ws-1' }, {
+        env: { [LAUNCH_OPTIONS_ENV]: configPath, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })).rejects.toMatchObject({ code: 'workspace-override-disabled' })
+      expect(calls.create).toHaveLength(0)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('开关开启时显式 folder 映射到所属工作区（defws/Pocket 例子 + DSBOT 例子）', async () => {
+    // 用纯路径映射验证用户给的两个例子（大小写不敏感、边界正确）
+    const defws = { id: 'ws-defws', title: 'defws', path: 'D:\\defws' }
+    const dsbot = { id: 'ws-dsbot', title: 'DSBOT', path: 'D:\\DSBOT' }
+    const registry = {
+      list: () => [defws, dsbot],
+      get: (id: string) => [defws, dsbot].find(x => x.id === id),
+    }
+
+    expect(findOwningWorkspace(registry as any, 'D:\\defws\\dsh-pocket-glide')?.id).toBe('ws-defws')
+    expect(findOwningWorkspace(registry as any, 'D:\\DSBOT\\plugins\\dsbot-session-create')?.id).toBe('ws-dsbot')
+    // 大小写不敏感
+    expect(findOwningWorkspace(registry as any, 'd:/defws/dsh-pocket-glide')?.id).toBe('ws-defws')
+    // 边界正确：D:\foobar 不命中 D:\foo
+    expect(findOwningWorkspace({ list: () => [{ id: 'ws-foo', path: 'D:\\foo' }] } as any, 'D:\\foobar')).toBeUndefined()
+    // 精确相等命中
+    expect(findOwningWorkspace(registry as any, 'D:\\defws')?.id).toBe('ws-defws')
+
+    // 取路径前缀最长匹配（嵌套工作区取内层）
+    expect(findOwningWorkspace({
+      list: () => [
+        { id: 'ws-outer', path: 'D:\\defws' },
+        { id: 'ws-inner', path: 'D:\\defws\\pocket' },
+      ],
+    } as any, 'D:\\defws\\pocket\\glide')?.id).toBe('ws-inner')
+    // 分隔符统一：正斜杠与反斜杠混写也能匹配
+    expect(findOwningWorkspace({ list: () => [{ id: 'ws-mix', path: 'D:/defws' }] } as any, 'D:\\defws\\x')?.id).toBe('ws-mix')
+
+    // 端到端：真实目录 + 开关开启 → workspaceId
+    const realDir = await tempFolder()
+    try {
+      await withConfig({ allowVariableWorkspace: true }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-real': { id: 'ws-real', title: '真实工作区', path: realDir } } })
+        const result = await createSessionIn(ctx, { ...base, folder: realDir }, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.workspaceId).toBe('ws-real')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+        expect(result.placement).toContain('真实工作区')
+      })
+    } finally {
+      await rm(realDir, { recursive: true, force: true })
+    }
+  })
+
+  test('开关开启时 folder 在任何已注册工作区外 → folder-outside-workspace，不建会话', async () => {
+    const realDir = await tempFolder()
+    try {
+      await withConfig({ allowVariableWorkspace: true }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-other': { id: 'ws-other', title: '别处', path: 'F:\\other-workspace' } } })
+        await expect(createSessionIn(ctx, { ...base, folder: realDir }, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })).rejects.toMatchObject({ code: 'folder-outside-workspace' })
+        expect(calls.create).toHaveLength(0)
+      })
+    } finally {
+      await rm(realDir, { recursive: true, force: true })
+    }
+  })
+
+  test('配置 folder/workDir 也映射到所属工作区；找不到所属工作区则报错（不建 ungrouped）', async () => {
     const dir = await tempFolder()
     try {
-      const { ctx, calls } = fakeCtx()
+      // config folder -> 映射到所属工作区
+      await withConfig({ folder: dir }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-cfg': { id: 'ws-cfg', title: '配置工作区', path: dir } } })
+        const result = await createSessionIn(ctx, base, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.workspaceId).toBe('ws-cfg')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+      })
+
+      // config workDir -> 映射到所属工作区
+      await withConfig({ workDir: dir }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-cfg2': { id: 'ws-cfg2', title: '配置工作区2', path: dir } } })
+        const result = await createSessionIn(ctx, base, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })
+        expect(calls.create[0]?.workspaceId).toBe('ws-cfg2')
+        expect(calls.create[0]).not.toHaveProperty('cwd')
+      })
+
+      // config folder 在工作区外 -> 报错
+      await withConfig({ folder: dir }, async (path) => {
+        const { ctx, calls } = fakeCtx({ workspaces: { 'ws-other': { id: 'ws-other', title: '别处', path: 'F:\\other-workspace' } } })
+        await expect(createSessionIn(ctx, base, {
+          env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+        })).rejects.toMatchObject({ code: 'folder-outside-workspace' })
+        expect(calls.create).toHaveLength(0)
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('folder 落位', () => {
+  test('存在的目录（开关开启）→ 映射到所属工作区，改名 + 投递（不再 ungrouped）', async () => {
+    const dir = await tempFolder()
+    try {
+      const { ctx, calls } = fakeCtx({ workspaces: { 'ws-dir': { id: 'ws-dir', title: '目录工作区', path: dir } } })
       const result = await createSessionIn(ctx, { title: '工作线', prompt: '干活', folder: dir })
-      expect(calls.create).toEqual([{ cwd: dir, agentPreset: 'standard' }])
+      expect(calls.create).toEqual([{ workspaceId: 'ws-dir', agentPreset: 'standard' }])
+      expect(calls.create[0]).not.toHaveProperty('cwd')
       expect(calls.rename).toHaveLength(1)
       expect(calls.rename[0][1]).toBe('工作线')
       expect(calls.prompt).toHaveLength(1)
@@ -519,6 +734,7 @@ describe('folder 落位', () => {
       // A1：投递文本 = 原 prompt 逐字前缀 + 固定要求段；台账 promptHead 仍取原 prompt（见下节）。
       expect(calls.prompt[0].content).toEqual([{ type: 'text', text: withTerminalMarkInstruction('干活') }])
       expect(result).toMatchObject({ sessionId: 'sess-1', title: '工作线', renamed: true })
+      expect(result.placement).toContain('目录工作区')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -549,7 +765,7 @@ describe('派送时自动追加终态标记要求（R1）', () => {
   test('A1 实跑 createSessionIn：投递文本逐字 = 原 prompt 前缀 + 要求段', async () => {
     const dir = await tempFolder()
     try {
-      const { ctx, calls } = fakeCtx()
+      const { ctx, calls } = fakeCtx({ workspaces: { 'ws-dir': { id: 'ws-dir', title: '目录工作区', path: dir } } })
       const prompt = '把这一单做完'
       await createSessionIn(ctx, { title: 'R1', prompt, folder: dir })
       expect(calls.prompt[0].content).toEqual([{ type: 'text', text: `${prompt}\n\n---\n${R1_INSTRUCTION}` }])
@@ -562,7 +778,7 @@ describe('派送时自动追加终态标记要求（R1）', () => {
     const dir = await tempFolder()
     try {
       const ledger = join(dir, 'ledger.jsonl')
-      const { ctx } = fakeCtx()
+      const { ctx } = fakeCtx({ workspaces: { 'ws-dir': { id: 'ws-dir', title: '目录工作区', path: dir } } })
       const prompt = '把这一单做完'
       await createSessionIn(ctx, { title: 'R1', prompt, folder: dir }, { ledger })
       const records = await readLedger(ledger)
@@ -761,6 +977,7 @@ describe('会话选项：agent preset 与权限模式', () => {
       permission: 'danger-full-access',
       preset: 'ops-ptc',
       team_mode: false,
+      allowVariableWorkspace: true,
     }), 'utf8')
     try {
       const { ctx, calls } = fakeCtx({
@@ -1223,6 +1440,7 @@ describe('launch options：配置里的 permission 原样生效', () => {
       permission,
       preset: 'standard',
       team_mode: false,
+      allowVariableWorkspace: true,
     }), 'utf8')
     return { dir, path }
   }
@@ -1418,7 +1636,7 @@ describe('return_to 跨 Bot 直投回执', () => {
     const ledgerFile = join(tmpDir, 'dispatched.jsonl')
     await writeFile(stateFile, JSON.stringify(fakeState), 'utf8')
 
-    const { ctx } = fakeCtx()
+    const { ctx } = fakeCtx({ workspaces: { 'ws-ret': { id: 'ws-ret', title: '回执工作区', path: tmpDir } } })
     const result = await createSessionIn(
       ctx,
       { title: '测试直投设计', prompt: '抓取产物', folder: tmpDir, return_to: '设计' },
@@ -1650,6 +1868,7 @@ describe('选档：auto / default / 档名，以及依据回传', () => {
       permission: 'danger-full-access',
       preset: 'cordis',
       team_mode: false,
+      allowVariableWorkspace: true,
     }), 'utf8')
     try {
       const { ctx, calls } = fakeCtx({ ...ws, presets: [{ id: 'standard' }, { id: 'cordis' }] })

@@ -40,7 +40,7 @@ const DISPATCHER_ID = 'session-bot-1'
 const DISPATCHER_HEADER = { provider: 'magpie-gateway', model: 'group/pool', reasoningEffort: 'high' }
 const DISPATCHER_EXEC = { agent: { session: { id: DISPATCHER_ID } } }
 
-function load(options: { viaGetOnly?: boolean; events?: unknown[]; noPage?: boolean; agentStatus?: string; dispatcherHeaderUnreadable?: boolean } = {}): { spec: Spec; tools: Map<string, Spec>; calls: Calls } {
+function load(options: { viaGetOnly?: boolean; events?: unknown[]; noPage?: boolean; agentStatus?: string; dispatcherHeaderUnreadable?: boolean; workspaces?: { id: string; title?: string; path: string }[] } = {}): { spec: Spec; tools: Map<string, Spec>; calls: Calls } {
   const tools = new Map<string, Spec>()
   const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [], approval: [] }
   const controller: Record<string, unknown> = {
@@ -69,8 +69,12 @@ function load(options: { viaGetOnly?: boolean; events?: unknown[]; noPage?: bool
     sessionTitle: { async rename(session: unknown, title: string) { calls.rename.push([session, title]) } },
     commands: { async execute(_agent: unknown, _line: string) { return { result: { kind: 'success' } } } },
     workspaceRegistry: {
-      get: (id: string) => (id === 'ws-1' ? { id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' } : undefined),
+      get: (id: string) => {
+        const all = [{ id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' }, ...(options.workspaces ?? [])]
+        return all.find(w => w.id === id)
+      },
       resolveByPath: () => undefined,
+      list: () => [{ id: 'ws-1', title: '投标', path: 'F:\\workspaces\\ws-1' }, ...(options.workspaces ?? [])],
       async archiveSession(id: string, o: unknown) { calls.archive.push([id, o]) },
     },
   }
@@ -91,6 +95,11 @@ beforeAll(async () => {
   await rm(AMBIENT_LEDGER, { force: true })
   await rm(AMBIENT_OUTBOX, { force: true })
   await rm(AMBIENT_LAUNCH_OPTIONS, { force: true })
+  // 既有用例大量显式传 workspace/folder 来测别的语义；给它们一份开启可变工作区的环境配置。
+  await writeFile(AMBIENT_LAUNCH_OPTIONS, JSON.stringify({
+    model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+    team_mode: false, workspace: '', folder: '', workDir: '', allowVariableWorkspace: true,
+  }), 'utf8')
   process.env.DSH_SESSION_CREATE_LEDGER = AMBIENT_LEDGER
   process.env.DSH_SESSION_CREATE_OUTBOX = AMBIENT_OUTBOX
   process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS = AMBIENT_LAUNCH_OPTIONS
@@ -144,12 +153,13 @@ describe('插件清单', () => {
 })
 
 describe('端到端（构建产物）', () => {
-  test('folder 落位：建会话 → 改名 → 投递，返回带 session id 的说明', async () => {
+  test('folder 落位：建会话 → 改名 → 投递，返回带 session id 的说明（映射到所属工作区）', async () => {
     const dir = await mkdtemp(join(TMP_ROOT, 'dsc-'))
     try {
-      const { spec, calls } = load()
+      const { spec, calls } = load({ workspaces: [{ id: 'ws-dir', title: '目录工作区', path: dir }] })
       const text = await spec.execute({ title: '投标跟进', prompt: '把 XX 做完', folder: dir })
-      expect(calls.create).toEqual([{ cwd: dir, agentPreset: 'standard' }])
+      expect(calls.create).toEqual([{ workspaceId: 'ws-dir', agentPreset: 'standard' }])
+      expect(calls.create[0]).not.toHaveProperty('cwd')
       expect(calls.rename[0][1]).toBe('投标跟进')
       expect(calls.prompt[0]).toMatchObject({ sessionId: 'sess-9', mode: 'queue' })
       expect(text).toContain('sess-9')
@@ -167,7 +177,7 @@ describe('端到端（构建产物）', () => {
   test('A2 构建产物投递文本逐字 = 原 prompt 前缀 + 终态标记要求段', async () => {
     const dir = await mkdtemp(join(TMP_ROOT, 'dsc-'))
     try {
-      const { spec, calls } = load()
+      const { spec, calls } = load({ workspaces: [{ id: 'ws-dir', title: '目录工作区', path: dir }] })
       const prompt = '把 XX 做完'
       await spec.execute({ title: 't', prompt, folder: dir })
       expect(calls.prompt[0].content).toEqual([{ type: 'text', text: `${prompt}\n\n---\n${R1_INSTRUCTION}` }])
@@ -367,7 +377,7 @@ describe('派送 → 读回（构建产物）', () => {
   test('派送后按 ID 读回：状态、消息、位置都拿得到', async () => {
     const dir = await mkdtemp(join(TMP_ROOT, 'dsc-read-'))
     try {
-      const { tools, calls } = load()
+      const { tools, calls } = load({ workspaces: [{ id: 'ws-read', title: '读回工作区', path: dir }] })
       const dispatchText = await (tools.get('create_session') as Spec).execute({ title: '读回一单', prompt: '把结论写出来', folder: dir })
       expect(dispatchText).toContain('sess-9')
 
@@ -376,7 +386,7 @@ describe('派送 → 读回（构建产物）', () => {
       expect(read).toContain('"读回一单"')
       expect(read).toContain('still working (turn 2 has not ended, read from the Session\'s own events)')
       expect(read).toContain('改完了，结论是 A。')
-      expect(read).toContain(`place: folder ${dir}`)
+      expect(read).toContain(`place: workspace 读回工作区 (mapped from folder ${dir})`)
       expect(calls.page[0]).toMatchObject({ address: { kind: 'session', sessionId: 'sess-9' }, throughSeq: 41, maxMessages: 40 })
     } finally {
       await rm(dir, { recursive: true, force: true })

@@ -7,6 +7,7 @@ export type FieldName =
   | 'permission'
   | 'preset'
   | 'team_mode'
+  | 'allowVariableWorkspace'
   | 'workspace'
   | 'folder'
   | 'workDir'
@@ -52,6 +53,7 @@ export type LaunchView = {
   permission: string
   preset: string
   team_mode: boolean
+  allowVariableWorkspace: boolean
   workspace: string
   folder: string
   workDir: string

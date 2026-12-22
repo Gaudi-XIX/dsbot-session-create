@@ -46,8 +46,8 @@ type Services = {
 }
 
 type Snapshot = {
-  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; workspace: string; folder: string; workDir: string }
-  template: { model: string; preset: string; permission: string }
+  current: { model: string; effort: string; permission: string; preset: string; team_mode: boolean; allowVariableWorkspace: boolean; workspace: string; folder: string; workDir: string }
+  template: { model: string; preset: string; permission: string; allowVariableWorkspace: boolean }
   fields: { name: string; kind: string; editable: boolean; value: unknown; reason?: string; options?: { value: string; label: string }[]; hint?: string }[]
   candidates: {
     presets: { value: string; label: string; note?: string }[]
@@ -163,6 +163,7 @@ function configText(overrides: Record<string, unknown> = {}): string {
     workspace: '',
     folder: '',
     workDir: '',
+    allowVariableWorkspace: false,
     ...overrides,
   }
   return `${JSON.stringify(body, null, 2)}\n`
@@ -226,7 +227,7 @@ function fullServices(): Services {
   }
 }
 
-const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'workspace', 'folder', 'workDir']
+const EDITABLE = ['model', 'effort', 'permission', 'preset', 'team_mode', 'allowVariableWorkspace', 'workspace', 'folder', 'workDir']
 const ALL_FIELDS = [...EDITABLE, 'title']
 
 describe('设置面板路由', () => {
@@ -262,8 +263,8 @@ describe('GET /session-create/launch-options', () => {
     expect(reply.headers['content-type']).toContain('application/json')
     const json = JSON.parse(reply.text) as Snapshot
 
-    // AC2.1 字段集恰为 8 个可改字段 ∪ {title}
-    expect(json.fields.length).toBe(9)
+    // 字段集恰为 9 个可改字段 ∪ {title}
+    expect(json.fields.length).toBe(10)
     expect(json.fields.map(field => field.name)).toEqual(ALL_FIELDS)
     expect(json.fields.filter(field => field.editable).map(field => field.name)).toEqual(EDITABLE)
     expect(json.current.preset).toBe('cordis')
@@ -321,6 +322,7 @@ describe('GET /session-create/launch-options', () => {
     const workspaceRow = json.fields.find(field => field.name === 'workspace')
     expect(workspaceRow?.editable).toBe(true)
     expect(workspaceRow?.value).toBe('')
+    expect(workspaceRow?.hint).toContain('所属已注册工作区')
   })
 
   test('只读行必带非空原因（readonly reason）', async () => {
@@ -409,7 +411,7 @@ describe('GET /session-create/launch-options', () => {
     const json = JSON.parse(reply.text) as Snapshot
     expect(json.sources.model).toBe('fallback')
     expect(json.sources.effort).toBe('fallback')
-    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'folder', 'workDir']) {
+    for (const name of ['preset', 'permission', 'workspace', 'team_mode', 'allowVariableWorkspace', 'folder', 'workDir']) {
       expect(json.sources[name]).toBe('host')
     }
   })
@@ -477,6 +479,7 @@ describe('POST /session-create/launch-options', () => {
       workspace: '',
       folder: dir,
       workDir: '',
+      allowVariableWorkspace: false,
     })
   })
 
@@ -490,6 +493,30 @@ describe('POST /session-create/launch-options', () => {
     const json = JSON.parse(reply.text) as Snapshot
     expect(json.current.workDir).toBe(dir)
     expect(loadLaunchConfig({ env: { [LAUNCH_OPTIONS_ENV]: path }, log: () => {} }).workDir).toBe(dir)
+  })
+
+  test('allowVariableWorkspace 开关可保存/回读/校验（UI 表单走同一 POST 通道）', async () => {
+    const { path } = await tempConfig('post-allow')
+    await writeFile(path, configText({ allowVariableWorkspace: false }), 'utf8')
+    const { ctx, routes } = fakeCtx({ services: fullServices() })
+    installPanel(ctx)
+    const route = routeOf(routes, PANEL_ROUTE)
+
+    const on = await callRoute(route, 'POST', { allowVariableWorkspace: true })
+    expect(on.status).toBe(200)
+    const onJson = JSON.parse(on.text) as Snapshot
+    expect(onJson.current.allowVariableWorkspace).toBe(true)
+    expect(loadLaunchConfig({ env: { [LAUNCH_OPTIONS_ENV]: path }, log: () => {} }).allowVariableWorkspace).toBe(true)
+
+    const off = await callRoute(route, 'POST', { allowVariableWorkspace: false })
+    expect(off.status).toBe(200)
+    expect((JSON.parse(off.text) as Snapshot).current.allowVariableWorkspace).toBe(false)
+
+    const bad = await callRoute(route, 'POST', { allowVariableWorkspace: 'yes' })
+    expect(bad.status).toBe(400)
+    expect((JSON.parse(bad.text) as { error: string }).error).toContain('allowVariableWorkspace 必须是布尔值')
+    // 写盘未被坏请求污染
+    expect(loadLaunchConfig({ env: { [LAUNCH_OPTIONS_ENV]: path }, log: () => {} }).allowVariableWorkspace).toBe(false)
   })
 
   test('文件不存在时先按模板生成，再写字段', async () => {

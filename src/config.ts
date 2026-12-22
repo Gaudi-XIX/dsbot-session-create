@@ -16,11 +16,14 @@ export type LaunchConfig = {
   //   workDir 非空 → 派出去的工作会话统一落到这里（须是已存在的目录），优先于 workspace/folder；
   //   workspace 非空 → 用这个工作区（id 或精确路径），会话真正挂进该工作区（出现在项目列表里），folder 忽略；
   //                    工作区须先在 DSH 里存在——要固定到某个工作区（如 work-session），先手动创建它；
-  //   workspace 为空、folder 非空 → 用这个文件夹，即「未分组」：会话不加入任何工作区；
+  //   workspace 为空、folder 非空 → 用这个文件夹，作为工作会话位置；实际落位时必须映射到所属已注册工作区，不得生成未分组会话；
   //   三个都空 → 不提供默认位置，每单必须自己给。
   workspace: string
   folder: string
   workDir: string
+  // false（默认）：create_session 不接受调用方显式传 workspace/folder，只使用本配置里的默认落点。
+  // true：允许显式传入 workspace/folder，但 folder 必须解析到包含它的已注册工作区（最长路径前缀匹配），不得生成未分组会话。
+  allowVariableWorkspace: boolean
 }
 
 // preset 字段的两个特殊值（不是宿主里真有的预设名）：
@@ -40,6 +43,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   workspace: '',
   folder: '',
   workDir: '',
+  allowVariableWorkspace: false,
 }
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULT_LAUNCH_CONFIG))
@@ -100,6 +104,7 @@ function renderTemplate(config: LaunchConfig): string {
     workspace: config.workspace,
     folder: config.folder,
     workDir: config.workDir,
+    allowVariableWorkspace: config.allowVariableWorkspace,
   }, null, 2)
   return `// launch-options.json — session.create 的本地启动选项
 // 只改值；整行 // 是注释，loader 会剥掉。未知字段、错类型都会让派单失败。
@@ -111,11 +116,14 @@ function renderTemplate(config: LaunchConfig): string {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// workspace: 空串＝未分组（会话不加入任何工作区，位置取 folder）；非空＝工作区 id 或精确路径，
-//            会话真正挂入该工作区（出现在项目列表里），folder 不生效。工作区须先手动建好；
+// allowVariableWorkspace: false（默认）＝调用方不能显式传 workspace/folder，只能用本文件默认落点；
+//            true＝允许显式传入，但 folder/workDir 实际落位时必须映射到所属已注册工作区（不建未分组会话）。
+// workspace: 空串＝不指定工作区（位置取 folder/workDir）；非空＝工作区 id 或精确路径，
+//            会话真正挂入该工作区（出现在项目列表里），folder/workDir 不生效。工作区须先手动建好；
 //            要固定到某个工作区（如 work-session），先在 DSH 里创建它。
-// folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
-// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
+// folder: 只在 workspace/workDir 为空时生效；写一个已存在的目录路径，落位时会映射到包含它的已注册工作区。
+// workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder；
+//          落位时会映射到包含它的已注册工作区。
 //
 // required 是 session.create 的单次参数（能力标签数组，如 ["files","bash","subagent"]），
 // 它跟着「这一单要什么工具」走，不写进本文件。
@@ -137,12 +145,18 @@ function validateString(value: unknown, field: string, fallback: string): string
   return trimmed || fallback
 }
 
-// 后来才加进配置的字段（workspace / folder / workDir）走这一条：缺省按空串读，写了就必须是字符串。
+// 后来才加进配置的字段（workspace / folder / workDir / allowVariableWorkspace）走这一条：缺省回落，写了就必须是对的类型。
 // 老用户的 launch-options.json 只有 6 个键，升级后不能因为缺字段就整单 fail-closed。
 function validateOptionalString(value: unknown, field: string): string {
   if (value === undefined) return ''
   if (typeof value !== 'string') throw invalid(`launch-options.json: ${field} 必须是字符串`)
   return value.trim()
+}
+
+function validateOptionalBoolean(value: unknown, field: string, fallback: boolean): boolean {
+  if (value === undefined) return fallback
+  if (typeof value !== 'boolean') throw invalid(`launch-options.json: ${field} 必须是布尔值`)
+  return value
 }
 
 export function validateLaunchConfig(value: unknown): LaunchConfig {
@@ -175,6 +189,7 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
   const workspaceValue = validateOptionalString(value.workspace, 'workspace')
   const folderValue = validateOptionalString(value.folder, 'folder')
   const workDirValue = validateOptionalString(value.workDir, 'workDir')
+  const allowVariableWorkspace = validateOptionalBoolean(value.allowVariableWorkspace, 'allowVariableWorkspace', false)
 
   return {
     model,
@@ -185,6 +200,7 @@ export function validateLaunchConfig(value: unknown): LaunchConfig {
     workspace: workspaceValue,
     folder: folderValue,
     workDir: workDirValue,
+    allowVariableWorkspace,
   }
 }
 

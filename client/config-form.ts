@@ -42,6 +42,7 @@ const LABELS: Record<FieldName, string> = {
   permission: '权限档',
   preset: '预设',
   team_mode: 'Agent 团队',
+  allowVariableWorkspace: '接受可变工作区',
   workspace: '工作区',
   folder: '文件夹',
   workDir: '工作会话落点目录',

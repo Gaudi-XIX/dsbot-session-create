@@ -27,6 +27,7 @@ import {
   writeOutbox,
   type ReceiptEntry,
 } from '../src/outbox'
+import { LAUNCH_OPTIONS_ENV } from '../src/config'
 
 const TMP_ROOT = uniqueTmpRoot('receipt-target')
 
@@ -173,6 +174,11 @@ function promptText(prompt: Record<string, unknown> | undefined): string {
 
 beforeAll(() => {
   mkdirSync(TMP_ROOT, { recursive: true })
+  // 既有用例显式传 workspace；给它们一份开启可变工作区的环境配置。
+  writeFileSync(join(TMP_ROOT, 'launch-options.json'), JSON.stringify({
+    model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+    team_mode: false, workspace: '', folder: '', workDir: '', allowVariableWorkspace: true,
+  }), 'utf8')
 })
 
 afterAll(async () => {
@@ -397,7 +403,11 @@ describe('派单期记账：Bot 身份写进台账', () => {
   function optionsFor(name: string, statePath: string | undefined) {
     return {
       ledger: ledgerFor(name),
-      env: { DSH_HOME: join(TMP_ROOT, `receipt-target-${name}`), DSH_SESSION_CREATE_OUTBOX: outboxFor(name) },
+      env: {
+        DSH_HOME: join(TMP_ROOT, `receipt-target-${name}`),
+        DSH_SESSION_CREATE_OUTBOX: outboxFor(name),
+        [LAUNCH_OPTIONS_ENV]: join(TMP_ROOT, 'launch-options.json'),
+      },
       home: TMP_ROOT,
       ...(statePath === undefined ? {} : { botStatePath: statePath }),
       dispatcherSessionId: 'chief-1',

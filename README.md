@@ -6,7 +6,7 @@
 
 给 DSH 加四个工具：
 
-- **`create_session`** —— 在指定的 DSH 工作区、或任意一个已存在的文件夹里开一个新会话，并把一段提示词投进去。开之前先把**模型**和**权限档**定下来。
+- **`create_session`** —— 在指定的 DSH 工作区、或任意一个已存在的文件夹里开一个新会话，并把一段提示词投进去。位置是否可由调用方指定由设置里的「接受可变工作区」开关控制；开之前先把**模型**和**权限档**定下来。
 - **`session_message`** —— 给**还在跑**的会话插一条消息（插队投放，它下一步就读到）；停下的会话一律把这条消息排回它自己接着做，不另开会话、不重灌上下文。
 - **`read_session_transcript`** —— 按会话 id 把它说过的话和当前状态读回来。
 - **`list_dispatched_sessions`** —— 看这个插件派过哪些会话、各自此刻什么状态。
@@ -44,8 +44,8 @@ list_dispatched_sessions(limit?, all?)
 | --- | --- | --- |
 | `title` | 是 | 新会话的名字，显示在会话列表里 |
 | `prompt` | 是 | 投进新会话的那段话（排队投放，`mode: 'queue'`） |
-| `workspace` | 二选一 | 工作区 id，或它的完整文件夹路径 |
-| `folder` | 二选一 | 任意一个存在的文件夹的完整路径 |
+| `workspace` | 二选一 | 工作区 id，或它的完整文件夹路径。**仅在「接受可变工作区」开关打开时可用**；关闭时传了整单失败（`workspace-override-disabled`） |
+| `folder` | 二选一 | 一个存在的文件夹的完整路径。**仅在「接受可变工作区」开关打开时可用**；关闭时传了整单失败。打开时必须落在某个已注册工作区内：插件取包含它的工作区（最长路径前缀、大小写不敏感、路径边界正确）并按该工作区的 `workspaceId` 建会话；落在所有工作区之外整单失败（`folder-outside-workspace`），绝不生成未分组会话 |
 | `preset` | 否 | agent 预设，三种写法见下面「agent 预设」：`auto`（缺省）＝先读宿主当前默认档、读不到兜底 `standard`；`default`＝不读宿主默认档、直接按 `standard` 建；其余＝档名（`standard` / `minimal` / `ptc` / `cordis`，宿主认的都行）。建会话时写进 header，开跑后不能换；名字宿主不认、或该档缺 `requires` 里的能力，都整单不建（除非 `launch-options.json` 的 `preset` 非空，那时以配置为准，三义不变） |
 | `requires` | 否 | 这一单必须有的能力面，数组：能力标签（`files` / `edit` / `write` / `search` / `bash` / `subagent` / `workflow` / `skill` / `web` / `document` / `cordis` / `plugins`）、包名（`@deepseek-ai/dsh-tool-fs` 这类），或该档声明里出现的名字。建会话**之前**拿目标档的声明清单比对，缺任何一项就整单失败、不建会话，报错列出缺什么、该档有什么；只对单次派单生效，不写进 `launch-options.json`。MCP 工具名（`mcp__server__tool` 形态）与 `mcp` 标签不要写进来——MCP 挂在 profile 层、不进任何内置档的声明，写了必然判缺失 |
 | `permission` | 否 | 权限档，见下面「权限档」（除非 `launch-options.json` 的 `permission` 非空） |
@@ -53,14 +53,14 @@ list_dispatched_sessions(limit?, all?)
 | `effort` | 否 | 推理档位；只在 `model` 也显式给出时随 `selectModel` 一起透传（`reasoningEffort`），不传则沿用派活会话自己的档位；不钉模型时此参数不起作用（除非 `launch-options.json` 的 `effort` 非空） |
 | `team_mode` | 否 | `true` = 建会话后、投提示词前调宿主的 agent-team 能力开团队模式；宿主没有这个能力就归档会话、整单失败（fail-closed）（不传时吃 `launch-options.json` 的 `team_mode`，它默认 `false`） |
 
-`workspace` 和 `folder` **必须给且只能给一个**。
+`workspace` 和 `folder` **必须给且只能给一个**（且仅在「接受可变工作区」开关打开时才能由调用方给）。
 
-两者的区别：
+两种写法的落位：
 
-- `workspace` —— 会话**真正挂入该工作区**：插件把宿主认的 `workspaceId` 交给 `sessionController.create`，会话出现在该工作区的项目列表里（带上工作区标签）。工作区须先在 DSH 里存在——要固定到某个工作区（如 `work-session`），先手动创建它。
-- `folder` —— 会话按 `cwd` 创建，**不加入任何 DSH 工作区**（未分组），用户的项目列表保持原样。
+- `workspace` —— 会话**真正挂入该工作区**：插件把宿主认的 `workspaceId` 交给 `sessionController.create`，会话出现在该工作区的项目列表里（带上工作区标签）。工作区须先在 DSH 里存在——要固定到某个工作区（如 `work-session`），先手动创建它。按 id 或精确路径解析。
+- `folder` —— 插件先确认目录存在，再在 `workspaceRegistry.list()` 里找**包含它的已注册工作区**（取路径前缀最长匹配，大小写不敏感、按路径边界比较，`D:\foo` 不会命中 `D:\foobar`），然后按那个工作区的 `workspaceId` 建会话。因此 `folder` 也不再生成「未分组」会话；落在所有工作区之外直接报错，不建会话。
 
-两者是同一个宿主 `create` 原语的两种落位方式（`workspaceId` 与 `cwd` 互斥），没有别的差别。
+两者最终都走同一个宿主 `create` 原语的 `workspaceId` 落位，区别只在位置是怎么定出来的。
 
 #### 模型
 
@@ -113,22 +113,23 @@ $DSH_HOME/bot/session-create/launch-options.json      # 可用 DSH_SESSION_CREAT
 | `permission` | `"danger-full-access"` | 派出去的会话默认开的权限档 |
 | `preset` | `"auto"` | 默认 agent 预设。`"auto"`＝每次派单时取宿主当前默认档、取不到兜底 `standard`；`"default"`＝不读宿主默认档、直接按 `standard` 建；其余＝档名 |
 | `team_mode` | `false` | `true` = 每单派送都开宿主 agent-team 模式 |
-| `workspace` | `""` | 默认工作区（id 或精确路径）。空 = 未分组（会话不加入任何工作区） |
-| `folder` | `""` | 默认文件夹，只在 `workspace` 为空时生效。两个都空 = 不提供默认位置，每单必须自己给 |
-| `workDir` | `""` | 工作会话落点目录。非空 = 所有没显式给位置的工作会话统一落到这个已存在的目录，优先于 `workspace`/`folder`（三者都空 = 每单必须自己给位置） |
+| `allowVariableWorkspace` | `false` | 是否接受调用方在 `create_session` 里显式传 `workspace`/`folder`。`false` = 显式位置一律拒绝（`workspace-override-disabled`），只用本文件默认落点；`true` = 允许显式位置，但 `folder`/`workDir` 仍须落到所属已注册工作区 |
+| `workspace` | `""` | 默认工作区（id 或精确路径）。空 = 不指定工作区，位置取 `folder`/`workDir`（落位时仍映射到所属工作区） |
+| `folder` | `""` | 默认文件夹，只在 `workspace`/`workDir` 为空时生效；作为会话位置使用时映射到包含它的已注册工作区。三者都空 = 不提供默认位置，每单必须自己给 |
+| `workDir` | `""` | 工作会话落点目录。非空 = 所有没显式给位置的工作会话统一落到这个已存在的目录，优先于 `workspace`/`folder`；落位时同样映射到包含它的已注册工作区（三者都空 = 每单必须自己给位置） |
 
 优先级：**工具显式参数 > 配置文件 > 内置默认**。配置写错（未知字段、类型不对、`provider/model` 格式非法）一律 **fail-closed**：整单拒绝派送并报 `config-invalid`，不猜着继续。模板写失败只警告并按内置默认走；已存在的配置读不出来则同样 fail-closed。
 
-位置字段的定序：显式 `workspace`/`folder` > 配置 `workDir` > 配置 `workspace` > 配置 `folder`；显式给了任何一项就整段跳过配置。四个都没给才报 `no-placement`——判定落在配置合并之后，所以配置里的默认位置真能补上这一单没给的位置。`workDir` 是给「工作会话统一落一个独立目录」用的：设了它，Bot 派出去、又没显式指定位置的工作会话都落到这里，与留在 `D:\DSBOT` 的 Bot 会话分开。
+位置字段的定序：显式 `workspace`/`folder` > 配置 `workDir` > 配置 `workspace` > 配置 `folder`；显式给了任何一项就整段跳过配置。四个都没给才报 `no-placement`——判定落在配置合并之后，所以配置里的默认位置真能补上这一单没给的位置。`workDir` 是给「工作会话统一落一个独立目录」用的：设了它，Bot 派出去、又没显式指定位置的工作会话都落到这里，与留在 `D:\DSBOT` 的 Bot 会话分开；它和 `folder` 一样，落位时必须落到包含它的已注册工作区，绝不生成未分组会话。
 
 #### 配置表单（插件详情页）
 
-配置入口是**插件详情页里的表单**（客户端半边 `dist/client.js`），不再是宿主自渲染的 HTML 页。表单把上面 8 个字段摆成一张表：`model` / `effort` 优先是下拉（候选来自宿主模型目录，目录拿不到才退成文本输入并在旁边标注兜底），`preset` / `permission` / `workspace` 恒为下拉（拿不到时分别退成随包五档、`danger-full-access` 单档、只留「未分组」），`team_mode` 是开关，`workspace` 下拉第 0 项是「未分组」，`folder` / `workDir` 是文本框；`title` 是只读行（每单必带，不进这份配置）。保存一次提交改动的字段，写盘后回读校验。
+配置入口是**插件详情页里的表单**（客户端半边 `dist/client.js`），不再是宿主自渲染的 HTML 页。表单把上面 9 个字段摆成一张表：`model` / `effort` 优先是下拉（候选来自宿主模型目录，目录拿不到才退成文本输入并在旁边标注兜底），`preset` / `permission` / `workspace` 恒为下拉（拿不到时分别退成随包五档、`danger-full-access` 单档、只留「未分组」），`team_mode` 与 `allowVariableWorkspace`（「接受可变工作区」）是开关，`workspace` 下拉第 0 项是「未分组」，`folder` / `workDir` 是文本框；`title` 是只读行（每单必带，不进这份配置）。保存一次提交改动的字段，写盘后回读校验。
 
 表单的数据通道是插件自己的两条宿主路由（宿主装了 `webServer` 才注册；没有就整块静默跳过，插件其余部分照常）：
 
-- `GET /session-create/launch-options` —— 返回 `{ current, template, fields, candidates, sources, failures }`：9 行字段视图、五组候选（preset / permission / workspace / model / effort）、逐字段标注候选来自宿主还是内置兜底。
-- `POST /session-create/launch-options` —— body 是 8 个可改字段的**可选子集**；未知字段、错类型、未知 `preset`、未知 `workspace`、`folder` / `workDir` 不是已存在目录、坏 body 一律 `400` + `{ error }`，一个字节都不写。
+- `GET /session-create/launch-options` —— 返回 `{ current, template, fields, candidates, sources, failures }`：10 行字段视图（9 个可改 + 只读 `title`）、五组候选（preset / permission / workspace / model / effort）、逐字段标注候选来自宿主还是内置兜底。
+- `POST /session-create/launch-options` —— body 是 9 个可改字段的**可选子集**；未知字段、错类型、未知 `preset`、未知 `workspace`、`folder` / `workDir` 不是已存在目录、坏 body 一律 `400` + `{ error }`，一个字节都不写。`allowVariableWorkspace` 走同一通道，必须是布尔值。
 
 写盘走临时文件 + `rename` 原子替换：逐字段按行找唯一命中行只换值，文件里其余字段与整行注释原样保留；找不到唯一命中行时整份重排（宁可丢注释也不留坏文件），并在响应里回 `reordered: true`。写后回读校验，回读不一致报 `write-verify-failed`。GET 与 POST 是同一个 handler 按 `req.method` 分派——宿主对重复的 `(kind, path)` 直接抛错，不能注册成两条 route。
 
@@ -285,7 +286,9 @@ $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION
 
 | 情况 | 结果 |
 | --- | --- |
+| 开关关闭时显式传 `workspace`/`folder` | 报错（`workspace-override-disabled`），不建会话 |
 | 文件夹不存在 | 报错，不建会话 |
+| 文件夹不在任何已注册工作区内 | 报错（`folder-outside-workspace`），不建会话，不生成未分组会话 |
 | 工作区认不出 | 报错，**不回落**到默认工作区 |
 | `workspace`/`folder` 两个都给或都不给 | 报错 |
 | `preset` 名字宿主不认 | 报错，不建会话 |

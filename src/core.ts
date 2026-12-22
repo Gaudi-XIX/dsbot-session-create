@@ -492,12 +492,64 @@ export async function isFolder(path: string): Promise<boolean> {
   }
 }
 
+export function normalizePathForMatch(input: string): string {
+  let s = input.trim().replace(/[\\\/]+/g, '/')
+  if (s === '/') return '/'
+  // 盘符根（字母 + 冒号 + 斜杠）只保留原样，别再吃掉分隔符
+  if (s.length === 3 && s[1] === ':' && s[2] === '/') return s.toLowerCase()
+  s = s.replace(/\/+$/, '')
+  return s.toLowerCase()
+}
+
+export function isPathInsideOrEqual(parentPath: string, childPath: string): boolean {
+  const parent = normalizePathForMatch(parentPath)
+  const child = normalizePathForMatch(childPath)
+  if (child === parent) return true
+  const prefix = parent.endsWith('/') ? parent : parent + '/'
+  return child.startsWith(prefix)
+}
+
+export function findOwningWorkspace(
+  registry: HostCtx['workspaceRegistry'],
+  folderPath: string,
+): WorkspaceEntry | undefined {
+  let entries: WorkspaceEntry[]
+  try {
+    const listed = registry?.list?.()
+    entries = Array.isArray(listed) ? listed : []
+  } catch {
+    return undefined
+  }
+  let best: WorkspaceEntry | undefined
+  let bestLen = -1
+  for (const entry of entries) {
+    const wsPath = typeof entry?.path === 'string' ? entry.path.trim() : ''
+    if (wsPath === '') continue
+    if (!isPathInsideOrEqual(wsPath, folderPath)) continue
+    const normalized = normalizePathForMatch(wsPath)
+    if (normalized.length > bestLen) {
+      best = entry
+      bestLen = normalized.length
+    }
+  }
+  return best
+}
+
 export async function resolvePlacement(ctx: HostCtx, folder?: string, workspace?: string): Promise<{ placement: Record<string, unknown>; text: string }> {
   if (folder !== undefined) {
     if (!(await isFolder(folder))) {
       throw new SessionCreateError('folder-missing', `"${folder}" is not an existing folder; no Session was made.`)
     }
-    return { placement: { cwd: folder }, text: `folder ${folder}` }
+    const owner = findOwningWorkspace(ctx.workspaceRegistry, folder)
+    if (!owner) {
+      throw new SessionCreateError('folder-outside-workspace', `"${folder}" is not inside any registered DSH workspace; no Session was made.`)
+    }
+    const targetId = owner.id
+    if (typeof targetId !== 'string' || targetId === '') {
+      throw new SessionCreateError('folder-outside-workspace', `"${folder}" matched a DSH workspace but that workspace gave no id; no Session was made.`)
+    }
+    const label = owner.title ?? targetId
+    return { placement: { workspaceId: targetId }, text: `workspace ${label} (mapped from folder ${folder})` }
   }
   const wanted = workspace as string
   const registry = ctx.workspaceRegistry as NonNullable<HostCtx['workspaceRegistry']>
@@ -918,6 +970,12 @@ export async function createSessionIn(
       agentTeams: ctx.agentTeams,
     },
   })
+  if (!launchConfig.allowVariableWorkspace && (folder !== undefined || workspace !== undefined)) {
+    throw new SessionCreateError(
+      'workspace-override-disabled',
+      'explicit workspace/folder is disabled by allowVariableWorkspace=false; no Session was made.',
+    )
+  }
   const merged = mergeLaunchConfig(options, launchConfig)
   // 「两个都没给」等到合并之后才判：配置里的 workspace/folder 能补上这一单没给的位置。
   // 错误码与文案与改动前逐字一致，只是判定时点从 validate() 后移到配置合并之后。

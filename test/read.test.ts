@@ -42,6 +42,11 @@ const previousLedger = process.env.DSH_SESSION_CREATE_LEDGER
 // 本文件里个别用例不显式给台账路径，此时会用默认落点 —— 指到 .tmp，绝不碰用户真实的 $DSH_HOME。
 beforeAll(async () => {
   await mkdir(TMP_ROOT, { recursive: true })
+  // 既有用例显式传 workspace；给它们一份开启可变工作区的环境配置。
+  await writeFile(join(TMP_ROOT, 'launch-options.json'), JSON.stringify({
+    model: '', effort: '', permission: 'danger-full-access', preset: 'auto',
+    team_mode: false, workspace: '', folder: '', workDir: '', allowVariableWorkspace: true,
+  }), 'utf8')
   process.env.DSH_SESSION_CREATE_LEDGER = AMBIENT_LEDGER
 })
 

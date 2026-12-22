@@ -40,13 +40,14 @@ export const FALLBACK_PERMISSION = 'danger-full-access'
 // 「未分组」不是魔法值：workspace 写空串，位置取 folder 那一列（design C-2）。
 export const UNGROUPED_LABEL = '未分组'
 
-// 表单能改的 8 个字段，顺序即快照里 fields 的顺序（第 9 行 title 只读，由 buildFields 追加）。
+// 表单能改的 9 个字段，顺序即快照里 fields 的顺序（第 10 行 title 只读，由 buildFields 追加）。
 export const EDITABLE_FIELDS = [
   'model',
   'effort',
   'permission',
   'preset',
   'team_mode',
+  'allowVariableWorkspace',
   'workspace',
   'folder',
   'workDir',
@@ -89,7 +90,7 @@ export type PanelSnapshot = {
   current: LaunchConfig
   /** 首次生成模板时各字段会写什么（宿主「新建会话」的当前默认；与实际落盘无关时也不写盘）。 */
   template: LaunchConfig
-  /** 9 行：8 个可改字段 + 只读的 title。 */
+  /** 10 行：9 个可改字段 + 只读的 title。 */
   fields: FieldView[]
   candidates: CandidateSet
   /** 逐字段标注候选是宿主给的还是内置兜底。 */
@@ -409,13 +410,22 @@ function buildFields(
       hint: template.team_mode ? '宿主当前默认：开' : '宿主当前默认：关',
     },
     {
+      name: 'allowVariableWorkspace',
+      kind: 'boolean',
+      editable: true,
+      value: current.allowVariableWorkspace,
+      hint: current.allowVariableWorkspace
+        ? '开：允许显式传入 workspace/folder；folder/workDir 落位时必须映射到所属已注册工作区（不建未分组会话）'
+        : '关（默认）：禁止显式传入 workspace/folder，只使用本页默认落点',
+    },
+    {
       name: 'workspace',
       kind: 'select',
       editable: true,
       value: current.workspace,
       options: candidates.workspaces,
       hint: current.workspace === ''
-        ? '未分组：位置取下面的文件夹'
+        ? '未指定工作区：位置取下面的 folder/workDir（落位时仍须映射到所属已注册工作区）'
         : `工作区 id：${current.workspace}（会话真正挂入该工作区，出现在项目列表里）`,
     },
     {
@@ -424,8 +434,8 @@ function buildFields(
       editable: true,
       value: current.folder,
       hint: current.workspace === ''
-        ? '工作区选「未分组」时用这个文件夹（须是已存在的目录）'
-        : '工作区非空时本字段不生效',
+        ? 'workspace/workDir 为空时用这个目录；落位时映射到包含它的已注册工作区（须是已存在目录）'
+        : 'workspace 非空时本字段不生效',
     },
     {
       name: 'workDir',
@@ -433,8 +443,8 @@ function buildFields(
       editable: true,
       value: current.workDir,
       hint: current.workDir === ''
-        ? '工作会话落点目录：填一个已存在的目录，所有没显式给位置的工作会话都落到这里（优先于工作区/文件夹）'
-        : `工作会话落点目录：${current.workDir}`,
+        ? '工作会话落点目录：填一个已存在的目录，没显式给位置的工作会话优先落到这里（落位时映射到所属已注册工作区）'
+        : `工作会话落点目录：${current.workDir}（落位时映射到所属已注册工作区）`,
     },
     {
       name: 'title',
@@ -469,6 +479,7 @@ async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } =
     permission: permissionState.source,
     preset: presetState.source,
     team_mode: 'host',
+    allowVariableWorkspace: 'host',
     workspace: workspaceState.source,
     // folder 是纯文本框：它不查任何宿主注册表，所以永远是 host（工作区注册表缺失只影响 workspace 那一列）。
     folder: 'host',
@@ -606,8 +617,8 @@ async function readPatch(host: PanelHostCtx, body: Record<string, unknown>): Pro
   for (const field of EDITABLE_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(body, field)) continue
     const value = body[field]
-    if (field === 'team_mode') {
-      if (typeof value !== 'boolean') throw new SessionCreateError('config-invalid', 'launch-options.json: team_mode 必须是布尔值')
+    if (field === 'team_mode' || field === 'allowVariableWorkspace') {
+      if (typeof value !== 'boolean') throw new SessionCreateError('config-invalid', `launch-options.json: ${field} 必须是布尔值`)
       patch[field] = value
       continue
     }
