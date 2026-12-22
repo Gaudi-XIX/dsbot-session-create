@@ -416,7 +416,7 @@ function buildFields(
       options: candidates.workspaces,
       hint: current.workspace === ''
         ? '未分组：位置取下面的文件夹'
-        : `工作区 id：${current.workspace}`,
+        : `工作区 id：${current.workspace}（会话真正挂入该工作区，出现在项目列表里）`,
     },
     {
       name: 'folder',

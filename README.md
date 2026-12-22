@@ -57,10 +57,10 @@ list_dispatched_sessions(limit?, all?)
 
 两者的区别：
 
-- `workspace` —— 会话使用目标工作区路径进行解析（按工作区标识），解析后与 folder 一样创建未分组（二等）会话，不加入任何 DSH 工作区项目列表。
-- `folder` —— 会话按 `cwd` 创建，**不加入任何 DSH 工作区**，用户的项目列表保持原样。
+- `workspace` —— 会话**真正挂入该工作区**：插件把宿主认的 `workspaceId` 交给 `sessionController.create`，会话出现在该工作区的项目列表里（带上工作区标签）。工作区须先在 DSH 里存在——要固定到某个工作区（如 `work-session`），先手动创建它。
+- `folder` —— 会话按 `cwd` 创建，**不加入任何 DSH 工作区**（未分组），用户的项目列表保持原样。
 
-两者是同一套宿主原语的两种落位方式，没有别的差别。
+两者是同一个宿主 `create` 原语的两种落位方式（`workspaceId` 与 `cwd` 互斥），没有别的差别。
 
 #### 模型
 
@@ -144,11 +144,11 @@ bun run build:client        # bun 须在 PATH，本机在 F:/Env/bun/bin
 
 档名由宿主判定（`/permission` 的合法值会随宿主升级漂移），本插件不硬编码白名单，只做三件事：
 
-- **显式传 `read-only` / `workspace-write` 会被改写成 `danger-full-access`**，并在结果里如实标出 `permissionOverriddenFrom`。理由：这两档带 `approval: ask`，派单会话无人应答就整轮卡死，而宿主没有「给已存在会话提权」的入口。要放行只读探针，在宿主环境里设 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1`（值必须严格等于 `1`）。这条守卫判的是**合并后的最终权限档**：工具参数与 `launch-options.json` 配置两条来源走同一道闸，配置写 `read-only` 同样被改写，并在 `permissionNote` 里说明改写来自配置。
-- **没传 `permission` 时一律开在 `danger-full-access`**，并在结果里带 `permissionNote` 说明（除非 `launch-options.json` 的 `permission` 非空 —— 那时以配置的档位为准，但仍受下一条改写约束）。理由：`auto` 档下宿主 auto-review 审查每一次工具调用，而派出去的会话无人值守——审查器没按约定给出判决时，宿主直接按拒绝处理、不重试也不降级，会话就卡在原地。要 `auto` 就**显式传**。
+- **`permission` 按工具参数 / `launch-options.json` 的原值生效，插件不改写。** `read-only` / `workspace-write` 这两档带 `approval: ask`，派单会话无人应答就整轮卡死；插件不改这两档的值，而是建会话后把审批策略压成 `never`（`applyDenyOnly`：走 `session.append('approval/policy', { policy: 'never' })`，不调 `ApprovalService.setPolicy`，后者会往会话里注入一条假消息）——审批判 deny 直接终结为拒绝、不弹窗。写不进去就归档这个会话并整单失败；建会话前若探到宿主没有 `session.append`，直接不建会话（fail-closed）。
+- **没传 `permission` 时一律开在 `danger-full-access`**，并在结果里带 `permissionNote` 说明（除非 `launch-options.json` 的 `permission` 非空 —— 那时以配置的档位为准，原样生效）。理由：`auto` 档下宿主 auto-review 审查每一次工具调用，而派出去的会话无人值守——审查器没按约定给出判决时，宿主直接按拒绝处理、不重试也不降级，会话就卡在原地。要 `auto` 就**显式传**。
 - **没有 `commands.execute` 时**设不了档：保持不传，吃宿主默认（本机默认就是全权限），并在结果里说明。
 - **显式要 `auto` 时**：宿主名单明确没有就整单失败、不建会话（`host-missing`）；名单读不到就照旧下发，让宿主的 `/permission` 自己去判认不认这个名字。
-- `auto` 档的第二步是把审批策略写成 `never`：`auto` 自带 `ask`，无人值守时 reviewer 判 deny 会变成整晚卡死。这一步走 `session.append('approval/policy', { policy: 'never' })`，不调 `ApprovalService.setPolicy`（后者会往会话里注入一条假消息）；写不进去就**归档这个会话并整单失败**——让会话带着 `ask` 活下去，等于埋一颗整晚卡死的雷。
+- `auto` 与受限档的第二步都是把审批策略写成 `never`：`auto` 自带 `ask`、受限档也带 `ask`，无人值守时 reviewer / 审批判 deny 会变成整晚卡死。这一步同样走 `session.append('approval/policy', { policy: 'never' })`，不调 `ApprovalService.setPolicy`；写不进去就**归档这个会话并整单失败**——让会话带着 `ask` 活下去，等于埋一颗整晚卡死的雷。
 - 有一处宿主机制产物要知道：`/permission auto` 那一步自己会写一条 `ask`，并往会话里注入一句「changed from "never" to "ask"」的 user 消息；本插件紧跟其后写 `never`，最终生效的是 `never`，但读 transcript 时会看到那条消息。
 
 ### 派送台账
@@ -159,7 +159,7 @@ bun run build:client        # bun 须在 PATH，本机在 F:/Env/bun/bin
 $DSH_HOME/bot/session-create/dispatched-sessions.jsonl      # 可用 DSH_SESSION_CREATE_LEDGER 覆盖
 ```
 
-每行记住：会话 id、标题、落位、提示词开头、派送时刻，以及这一单实际下发的 `preset` / `permission` / `permissionOverriddenFrom` / `approvalPolicy`，和**派活人的会话 id**（回执按它投回去）。建了会话、但**权限档**这一步失败的单会补写一行 `failed`（`src/core.ts:621`），否则事后谁都在会话列表里找不到那个空会话；提示词投递失败走另一条路——归档会话并报 `prompt-failed`，不写台账。
+每行记住：会话 id、标题、落位、提示词开头、派送时刻，以及这一单实际下发的 `preset` / `permission` / `approvalPolicy`，和**派活人的会话 id**（回执按它投回去）。建了会话、但**权限档**这一步失败的单会补写一行 `failed`（`src/core.ts:621`），否则事后谁都在会话列表里找不到那个空会话；提示词投递失败走另一条路——归档会话并报 `prompt-failed`，不写台账。
 
 台账写失败**不会**让整次派送算失败（会话已经建出来了），但结果里会带 `ledgerError`，并写明「自己手动记下这个 session id」。
 
@@ -358,7 +358,7 @@ node <某个 node_modules>/typescript/bin/tsc --noEmit -p . --typeRoots <同一�
 - `bun run build` 之后 `git status` 只见预期改动：`index.js` 与 `src/` 同步（126,053 B / sha256 e06b1d2a15af176fc15210d524e37292bc8251bd09c0a6120e716743800eb1bf）。
 - `bun test`：293 pass / 0 fail / 1185 次断言，8 个文件（bun 1.3.13）。
 - `tsc --noEmit -p . --typeRoots <现成的 node_modules>/@types`（借一份现成的 `typescript` 与 `@types/node`，见「开发」）：0 个错误（本机已无现成的 `typescript` 可借，本次发版未复跑，读数为 2026-11-28 首验）。**不带 `--typeRoots` 会报 `error TS2688: Cannot find type definition file for 'node'.` 并退出码 2**——本仓没有自己的 `node_modules`。
-- 0.2.0 那份构建的**描述文本确实在真实宿主里加载过**：宿主会话的工具表里 `create_session` 带上了 `model` 参数与 `auto` 权限段（`never the host's global default`、`DSBOT_ALLOW_RESTRICTIVE_PERMISSION`），说明 profile 挂的就是本仓的 `index.js`。0.4.0、0.5.0 与 0.6.0 的改动都要重启宿主之后才生效（重启只能由用户执行）。
+- 0.2.0 那份构建的**描述文本确实在真实宿主里加载过**：宿主会话的工具表里 `create_session` 带上了 `model` 参数与 `auto` 权限段（`never the host's global default`、当时的 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION` 开关，后续版本已移除），说明 profile 挂的就是本仓的 `index.js`。此后各版改动（含本次未发布改动）都要重启宿主之后才生效（重启只能由用户执行）。
 
 **尚未验证**
 

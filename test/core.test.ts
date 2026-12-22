@@ -271,8 +271,8 @@ describe('服务获取（ctx.get 宽容路径 · 不写 inject 硬声明）', ()
     const host = resolveServices(ctx)
     expect(preflight(host)).toEqual([])
     const result = await createSessionIn(host, { title: 't', prompt: 'p', workspace: 'w' })
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\w', agentPreset: 'standard' }])
-    expect(calls.create[0]).not.toHaveProperty('workspaceId')
+    expect(calls.create).toEqual([{ workspaceId: 'w', agentPreset: 'standard' }])
+    expect(calls.create[0]).not.toHaveProperty('cwd')
     expect(result.sessionId).toBe('sess-1')
   })
 
@@ -355,7 +355,7 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
       const result = await createSessionIn(ctx, base, {
         env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
       })
-      expect(calls.create[0]?.cwd).toBe('F:\\workspaces\\ws-1')
+      expect(calls.create[0]?.workspaceId).toBe('ws-1')
       expect(result.placement).toContain('投标')
     })
 
@@ -410,7 +410,7 @@ describe('位置默认值：配置补位置，显式压过默认', () => {
         const result = await createSessionIn(ctx, { ...base, workspace: 'ws-1' }, {
           env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
         })
-        expect(calls.create[0]?.cwd).toBe('F:\\workspaces\\ws-1')
+        expect(calls.create[0]?.workspaceId).toBe('ws-1')
         expect(result.placement).toContain('投标')
       })
     } finally {
@@ -489,7 +489,7 @@ describe('端到端：一次派单带自定义参数（end-to-end custom params�
       effort: 'high',
       workspace: 'ws-1',
     })
-    expect(calls.create[0]).toMatchObject({ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'cordis' })
+    expect(calls.create[0]).toMatchObject({ workspaceId: 'ws-1', agentPreset: 'cordis' })
     expect(calls.selectModel[0]).toMatchObject({
       provider: 'magpie-gateway',
       model: 'group/pool',
@@ -590,16 +590,16 @@ describe('workspace 落位', () => {
   test('按 id 命中 → workspaceId 落位', async () => {
     const { ctx, calls } = fakeCtx({ workspaces: { 'ws-1': { id: 'ws-1', title: '投标' } } })
     const result = await createSessionIn(ctx, { title: 't', prompt: 'p', workspace: 'ws-1' })
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'standard' }])
-    expect(calls.create[0]).not.toHaveProperty('workspaceId')
+    expect(calls.create).toEqual([{ workspaceId: 'ws-1', agentPreset: 'standard' }])
+    expect(calls.create[0]).not.toHaveProperty('cwd')
     expect(result.placement).toContain('投标')
   })
 
   test('按路径命中（id 未命中时回退 resolveByPath）', async () => {
     const { ctx, calls } = fakeCtx({ paths: { 'F:\\proj': { id: 'ws-9', title: 'proj', path: 'F:\\proj' } } })
     await createSessionIn(ctx, { title: 't', prompt: 'p', workspace: 'F:\\proj' })
-    expect(calls.create).toEqual([{ cwd: 'F:\\proj', agentPreset: 'standard' }])
-    expect(calls.create[0]).not.toHaveProperty('workspaceId')
+    expect(calls.create).toEqual([{ workspaceId: 'ws-9', agentPreset: 'standard' }])
+    expect(calls.create[0]).not.toHaveProperty('cwd')
   })
 
   test('workspace 认不出 → 报错，不回落默认工作区', async () => {
@@ -609,7 +609,7 @@ describe('workspace 落位', () => {
   })
 
   test('命中工作区但没给 id → 报错，不拿路径当 workspaceId', async () => {
-    const { ctx, calls } = fakeCtx({ paths: { 'F:\\proj': { title: 'proj' } } })
+    const { ctx, calls } = fakeCtx({ paths: { 'F:\\proj': { id: undefined, title: 'proj' } } })
     await expect(createSessionIn(ctx, { title: 't', prompt: 'p', workspace: 'F:\\proj' })).rejects.toMatchObject({ code: 'workspace-unknown' })
     expect(calls.create).toHaveLength(0)
   })
@@ -720,7 +720,7 @@ describe('会话选项：agent preset 与权限模式', () => {
   test('preset 走 create 的 agentPreset 字段，且先查过宿主有没有这个预设', async () => {
     const { ctx, calls } = fakeCtx(ws)
     const result = await createSessionIn(ctx, { ...base, preset: 'ptc' })
-    expect(calls.create[0]).toMatchObject({ cwd: 'F:\\workspaces\\w', agentPreset: 'ptc' })
+    expect(calls.create[0]).toMatchObject({ workspaceId: 'w', agentPreset: 'ptc' })
     expect(calls.order).toEqual(['list', 'create', 'execute', 'prompt'])
     expect(result.preset).toBe('ptc')
   })
@@ -838,32 +838,50 @@ describe('会话选项：agent preset 与权限模式', () => {
     expect(calls.command[0][1]).toBe('/permission danger-full-access')
     expect(calls.order).toEqual(['create', 'execute', 'prompt'])
     expect(result.permission).toBe('danger-full-access')
-    expect(result.permissionOverriddenFrom).toBeUndefined()
   })
 
-  // 2026-11-01 守卫：read-only / workspace-write 的审批策略是 ask，派出去的会话没人应答就整轮卡死，
-  // 而且宿主没有给已存在会话提权的入口 —— 这两档一律改写成全权限，调用方原本要的值如实带出来。
-  test('read-only 与 workspace-write（含大小写与空白变体）被改写成 danger-full-access，原值带在 permissionOverriddenFrom 上', async () => {
+  // 2026-12-22：permission 一律按原值下发、不改写。read-only / workspace-write 两档带 approval: ask，
+  // 无人值守就整轮卡死——建会话后把审批策略压成 never（deny 直接终结为拒绝），值本身照发。
+  test('read-only 与 workspace-write 原样下发（含大小写与空白变体），并建会话后把审批策略压成 never', async () => {
     for (const asked of ['read-only', 'workspace-write', 'READ-ONLY', ' Workspace-Write ']) {
       const { ctx, calls } = fakeCtx(ws)
       const result = await createSessionIn(ctx, { ...base, permission: asked })
-      expect(calls.command[0][1]).toBe('/permission danger-full-access')
-      expect(result.permission).toBe('danger-full-access')
-      expect(result.permissionOverriddenFrom).toBe(asked.trim())
+      expect(calls.command[0][1]).toBe('/permission ' + asked.trim())
+      expect(result.permission).toBe(asked.trim())
+      expect(calls.approval).toEqual([['approval/policy', { policy: 'never' }]])
+      expect(result.approvalPolicy).toBe('never')
     }
   })
 
-  test('环境开关 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 时原值照发（要派只读探针时用）', async () => {
-    process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION = '1'
-    try {
-      const { ctx, calls } = fakeCtx(ws)
-      const result = await createSessionIn(ctx, { ...base, permission: 'read-only' })
-      expect(calls.command[0][1]).toBe('/permission read-only')
-      expect(result.permission).toBe('read-only')
-      expect(result.permissionOverriddenFrom).toBeUndefined()
-    } finally {
-      delete process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION
-    }
+  test('缺 session.append → 受限档建会话之前就报错，不建会话（不落空会话）', async () => {
+    const { ctx, calls } = fakeCtx({ ...ws, resolveAgent: () => ({ agent: { session: { id: 'x' } } }) })
+    const error = (await createSessionIn(ctx, { ...base, permission: 'workspace-write' }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('host-missing')
+    expect(error.message).toContain('session.append')
+    expect(calls.create).toHaveLength(0)
+  })
+
+  test('pre-check 探不到 dispatcher（resolveAgent 抛错）→ 建后 applyDenyOnly 兜底：归档并失败', async () => {
+    const dir = await tempFolder()
+    const ledger = join(dir, 'ledger.jsonl')
+    const { ctx, calls } = fakeCtx({
+      ...ws,
+      resolveAgent: (id?: string) => {
+        if (id === DISPATCHER_ID) throw new Error('dispatcher unavailable')
+        // 新会话：有 session 但没有 append，applyPermission 能走完、applyDenyOnly 会 fail-closed
+        return { agent: { session: { id } } } as never
+      },
+    })
+    const error = (await createSessionIn(ctx, { ...base, permission: 'read-only' }, { ledger }).catch(e => e)) as SessionCreateError
+    expect(error.code).toBe('host-missing')
+    expect(error.message).toContain('session.append')
+    expect(calls.create).toHaveLength(1)
+    expect(calls.archive).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(0)
+    const records = (await readFile(ledger, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(records[0].sessionId).toBe('sess-1')
+    expect(records[0].failed).toContain('session.append')
+    await rm(dir, { recursive: true, force: true })
   })
 
   test('两项一起给：先 list、再 create（带 preset）、再 execute、最后 prompt', async () => {
@@ -884,15 +902,18 @@ describe('会话选项：agent preset 与权限模式', () => {
     expect(calls.order).toEqual(['create', 'execute', 'approval', 'prompt'])
     expect(result.permission).toBe('auto')
     expect(result.approvalPolicy).toBe('never')
-    expect(result.permissionOverriddenFrom).toBeUndefined()
   })
 
-  test('非 auto 档一概不碰审批策略（不影响别的设定）', async () => {
-    for (const p of ['danger-full-access', 'read-only', 'workspace-write']) {
+  test('danger-full-access 不碰审批策略；受限档写 never（auto 已单独覆盖）', async () => {
+    const full = fakeCtx(ws)
+    const fullResult = await createSessionIn(full.ctx, { ...base, permission: 'danger-full-access' })
+    expect(full.calls.approval).toHaveLength(0)
+    expect(fullResult.approvalPolicy).toBeUndefined()
+    for (const p of ['read-only', 'workspace-write']) {
       const { ctx, calls } = fakeCtx(ws)
       const result = await createSessionIn(ctx, { ...base, permission: p })
-      expect(calls.approval).toHaveLength(0)
-      expect(result.approvalPolicy).toBeUndefined()
+      expect(calls.approval).toEqual([['approval/policy', { policy: 'never' }]])
+      expect(result.approvalPolicy).toBe('never')
     }
   })
 
@@ -1021,11 +1042,10 @@ describe('会话选项：agent preset 与权限模式', () => {
     await createSessionIn(ctx, { ...base, preset: 'ptc', permission: 'read-only' }, { ledger })
     await createSessionIn(ctx, base, { ledger })
     const records = (await readFile(ledger, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-    expect(records[0]).toMatchObject({ preset: 'ptc', permission: 'danger-full-access', permissionOverriddenFrom: 'read-only' })
+    expect(records[0]).toMatchObject({ preset: 'ptc', permission: 'read-only', approvalPolicy: 'never' })
     expect(records[1].preset).toBeUndefined()
     expect(records[1].permission).toBe('danger-full-access')
     expect(records[1].approvalPolicy).toBeUndefined()
-    expect(records[1].permissionOverriddenFrom).toBeUndefined()
     await rm(dir, { recursive: true, force: true })
   })
 })
@@ -1188,9 +1208,9 @@ describe('launch options：effort 只在钉模型时透传；team_mode 失败 fa
   })
 })
 
-// 受限档守卫必须落在「合并后的最终 permission」上：配置文件给的档位与工具参数走同一道闸。
-// 2026-11-01 起的守卫原本只在 readOptions 里拦工具入参，配置层的 read-only 绕了过去（review F-1）。
-describe('launch options：配置层的 permission 也过受限档守卫', () => {
+// 配置里的 permission 原样生效：配置档位与工具参数走同一条下发路径，都不改写。
+// read-only / workspace-write 来自配置时同样建会话后把审批策略压成 never。
+describe('launch options：配置里的 permission 原样生效', () => {
   const base = { title: 't', prompt: 'p', workspace: 'w' }
   const ws = { workspaces: { w: { id: 'w' } } }
 
@@ -1207,25 +1227,8 @@ describe('launch options：配置层的 permission 也过受限档守卫', () =>
     return { dir, path }
   }
 
-  test('配置写 read-only：下发 danger-full-access，原值带在 permissionOverriddenFrom 上并说明来自配置', async () => {
+  test('配置写 read-only：原样下发，建会话后审批策略压 never', async () => {
     const { dir, path } = await configWith('read-only')
-    try {
-      const { ctx, calls } = fakeCtx(ws)
-      const result = await createSessionIn(ctx, base, {
-        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
-      })
-      expect(calls.command.map(c => c[1])).toEqual(['/permission danger-full-access'])
-      expect(result.permission).toBe('danger-full-access')
-      expect(result.permissionOverriddenFrom).toBe('read-only')
-      expect(result.permissionNote).toContain('launch-options.json')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  test('环境开关 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 时配置里的 read-only 照发，不改写', async () => {
-    const { dir, path } = await configWith('read-only')
-    process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION = '1'
     try {
       const { ctx, calls } = fakeCtx(ws)
       const result = await createSessionIn(ctx, base, {
@@ -1233,9 +1236,24 @@ describe('launch options：配置层的 permission 也过受限档守卫', () =>
       })
       expect(calls.command.map(c => c[1])).toEqual(['/permission read-only'])
       expect(result.permission).toBe('read-only')
-      expect(result.permissionOverriddenFrom).toBeUndefined()
+      expect(result.approvalPolicy).toBe('never')
+      expect(calls.approval).toEqual([['approval/policy', { policy: 'never' }]])
     } finally {
-      delete process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('配置写 workspace-write：同样原样下发并压 never', async () => {
+    const { dir, path } = await configWith('workspace-write')
+    try {
+      const { ctx, calls } = fakeCtx(ws)
+      const result = await createSessionIn(ctx, base, {
+        env: { [LAUNCH_OPTIONS_ENV]: path, DSH_SESSION_CREATE_OUTBOX_DISABLE: '1' },
+      })
+      expect(calls.command.map(c => c[1])).toEqual(['/permission workspace-write'])
+      expect(result.permission).toBe('workspace-write')
+      expect(result.approvalPolicy).toBe('never')
+    } finally {
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -1249,7 +1267,6 @@ describe('launch options：配置层的 permission 也过受限档守卫', () =>
       })
       expect(calls.command.map(c => c[1])).toEqual(['/permission danger-full-access'])
       expect(result.permission).toBe('danger-full-access')
-      expect(result.permissionOverriddenFrom).toBeUndefined()
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

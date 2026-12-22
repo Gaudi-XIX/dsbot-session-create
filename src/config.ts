@@ -14,7 +14,8 @@ export type LaunchConfig = {
   team_mode: boolean
   // 位置默认值（表单里的「工作会话落点目录」「工作区」与「未分组」）：
   //   workDir 非空 → 派出去的工作会话统一落到这里（须是已存在的目录），优先于 workspace/folder；
-  //   workspace 非空 → 用这个工作区（id 或精确路径），folder 忽略；
+  //   workspace 非空 → 用这个工作区（id 或精确路径），会话真正挂进该工作区（出现在项目列表里），folder 忽略；
+  //                    工作区须先在 DSH 里存在——要固定到某个工作区（如 work-session），先手动创建它；
   //   workspace 为空、folder 非空 → 用这个文件夹，即「未分组」：会话不加入任何工作区；
   //   三个都空 → 不提供默认位置，每单必须自己给。
   workspace: string
@@ -110,7 +111,9 @@ function renderTemplate(config: LaunchConfig): string {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
+// workspace: 空串＝未分组（会话不加入任何工作区，位置取 folder）；非空＝工作区 id 或精确路径，
+//            会话真正挂入该工作区（出现在项目列表里），folder 不生效。工作区须先手动建好；
+//            要固定到某个工作区（如 work-session），先在 DSH 里创建它。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 // workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
 //

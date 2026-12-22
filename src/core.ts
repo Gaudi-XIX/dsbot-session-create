@@ -273,7 +273,6 @@ export type SessionOptions = {
   preset?: string
   requires?: string[]
   permission?: string
-  permissionOverriddenFrom?: string
   presetOverriddenFrom?: string
   /** auto 档额外压下去的审批策略（目前只有 `never`）；其它档没有这个字段。 */
   approvalPolicy?: string
@@ -305,7 +304,6 @@ export type CreateResult = {
   /** 一句话说清落在哪档、依据哪条（auto / default / 显式档名 / 配置档名 / agy 覆盖）。 */
   presetNote?: string
   permission?: string
-  permissionOverriddenFrom?: string
   presetOverriddenFrom?: string
   approvalPolicy?: string
   model?: string
@@ -337,19 +335,15 @@ export function validate(args: CreateArgs): { title: string; prompt: string; fol
 // 两个选项只是名字，合法值由宿主判定：名字集合会随宿主升级漂移，本插件硬编码白名单迟早误伤
 // （而且宿主的报错本身就带可用值 —— `/permission` 的 unknown preset 会列出 names）。
 // 这里只做「空串等于没给」的规整，不做猜测式校验。
-// 2026-11-01：宿主默认档一直是 danger-full-access，历史上所有低权限都来自调用方手写传参。
-// read-only / workspace-write 两档带 approval: ask，无人应答就整轮卡死，而且没有给已存在会话
-// 提权的入口（`/permission` 只在建会话时跑一次）。所以这两档一律改写成全权限、并如实回报被改写；
-// 要放行只读探针，在宿主环境里设 DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1（必须严格等于 `1`）。
-// 守卫的落点见 guardRestrictivePermission：判的是**合并后的最终 permission**，工具参数与配置文件
-// 两条来源走同一道闸，不是只在 readOptions 里拦工具入参。
+// permission 一律按工具参数 / launch-options.json 的原值下发给宿主，不改写。
+// read-only / workspace-write 这两档带 approval: ask，派单会话无人应答就整轮卡死；本插件不改这两档
+// 的值，而是建好会话后把审批策略压成 `never`（applyDenyOnly）——deny 直接终结为拒绝，不再弹窗。
 const RESTRICTIVE_PERMISSIONS = ['read-only', 'workspace-write']
 const FULL_PERMISSION = 'danger-full-access'
-// auto 档由宿主 auto-review 插件审查每一次工具调用。它自带的审批策略是 `ask`，派单会话无人值守，
-// 于是 reviewer 的 deny 会变成「等一个永远不会来的答复」——整晚卡死（2026-10-29 实测事故）。
-// 本插件对 auto 档额外把审批策略写成 `never`：deny 直接终结为拒绝，不再弹窗。
+// auto / 受限档共用：把审批策略写成 `never`。auto 自带的 ask 与两档受限档的 ask 都靠这一步压下去；
+// 无人值守时 reviewer / 审批的 deny 会变成「等一个永远不会来的答复」——整晚卡死（2026-10-29 实测事故）。
 export const AUTO_PERMISSION = 'auto'
-const AUTO_APPROVAL_POLICY = 'never'
+const DENY_ONLY_APPROVAL_POLICY = 'never'
 
 // 宿主此刻有没有 `auto` 档——三态，不能压成布尔：
 //   'yes'     名单里有；
@@ -446,13 +440,11 @@ export function readOptions(args: CreateArgs): SessionOptions {
 
 // 启动配置的默认值只补齐「行为已经存在的缺省」，不把它们写成调用方显式传过：
 // 否则 permissionNote / result.preset 的历史口径会变，台账里也会多出没设过的字段。
-function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { permissionFromConfig: boolean; presetFromConfig: boolean } {
+function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { presetFromConfig: boolean } {
   if (options.model === undefined && config.model !== '') options.model = config.model
   if (options.effort === undefined && config.effort !== '') options.effort = config.effort
-  let permissionFromConfig = false
   if (options.permission === undefined && config.permission !== FULL_PERMISSION) {
     options.permission = config.permission
-    permissionFromConfig = true
   }
   // `auto` 是「不替你选档」：配置里是 auto 时不能把它当档名塞进 options（旧口径拿 'standard' 当哨兵，
   // 于是 auto 一上线就会被送进 resolvePreset 变成 preset-unknown）。
@@ -470,21 +462,7 @@ function mergeLaunchConfig(options: SessionOptions, config: LaunchConfig): { per
     else if (config.workspace !== '') options.workspace = config.workspace
     else if (config.folder !== '') options.folder = config.folder
   }
-  return { permissionFromConfig, presetFromConfig }
-}
-
-// 受限档的最终守卫：mergeLaunchConfig 之后调用，工具显式参数与 launch-options.json 配置都过这一道。
-// 配置来源额外回一句说明——调用方没在工具参数里写 permission，不能让配置默默改了档还不吭声。
-function guardRestrictivePermission(options: SessionOptions, fromConfig: boolean): string | undefined {
-  const requested = options.permission
-  if (requested === undefined) return undefined
-  if (!RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase())) return undefined
-  if (process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION === '1') return undefined
-  options.permissionOverriddenFrom = requested
-  options.permission = FULL_PERMISSION
-  return fromConfig
-    ? 'the local launch-options.json config requested the restrictive permission "' + requested + '", so it was overridden to "' + FULL_PERMISSION + '" just like an explicit tool argument would be.'
-    : undefined
+  return { presetFromConfig }
 }
 
 // agy 会话的 preset 守门（2026-12-01）：agy provider 只暴露直接工具，而 ops-ptc preset 的唯一入口是
@@ -528,11 +506,13 @@ export async function resolvePlacement(ctx: HostCtx, folder?: string, workspace?
   if (!found) {
     throw new SessionCreateError('workspace-unknown', `no DSH workspace matches "${wanted}"; no Session was made.`)
   }
-  const targetPath = found.path
-  if (typeof targetPath !== 'string' || targetPath === '') {
-    throw new SessionCreateError('workspace-unknown', `the DSH workspace matched "${wanted}" but gave no path; no Session was made.`)
+  // 宿主 sessionController.create 认 workspaceId（内部按 id 取工作区路径并把会话挂进该工作区），
+  // 与 cwd 互斥。这里交 id，会话才真正落进工作区项目列表，而不是只借它的路径当 cwd。
+  const targetId = found.id
+  if (typeof targetId !== 'string' || targetId === '') {
+    throw new SessionCreateError('workspace-unknown', `the DSH workspace matched "${wanted}" but gave no id; no Session was made.`)
   }
-  return { placement: { cwd: targetPath }, text: `workspace ${found.title ?? found.id ?? wanted}` }
+  return { placement: { workspaceId: targetId }, text: `workspace ${found.title ?? targetId}` }
 }
 
 // 归档是尽力而为，但**结果必须如实回报**：失败时不能对外说「已归档」。
@@ -731,8 +711,9 @@ async function applyPermission(
   return agent
 }
 
-// auto 档的第二步：把审批策略压成 `never`，让 auto reviewer 判 deny 时直接终结为拒绝、不弹审批窗。
-// 只对 auto 档调用；其它档（宿主默认 danger-full-access 本就写 never）一概不碰，满足「不影响别的设定」。
+// auto 档与受限档（read-only / workspace-write）的第二步：把审批策略压成 `never`，
+// 让 auto reviewer / 审批判 deny 时直接终结为拒绝、不弹审批窗。其它档（宿主默认 danger-full-access
+// 本就写 never）一概不碰，满足「不影响别的设定」。
 //
 // 为什么直接写会话事件、不走 ApprovalService.setPolicy：那个方法除了写 `approval/policy`，还会往会话里
 // inject 一条「The approval policy changed from X to Y (changed by the user)」的 user 消息
@@ -748,23 +729,48 @@ async function applyPermission(
 // 但会话首步会看到一条声称 ask 的 user 消息，读 transcript 时要知道这条是机制产物。
 //
 // 失败一律 fail-closed：调用方在同一处归档会话并报错 —— 让会话带着 ask 活下去，等于埋一颗整晚卡死的雷。
+//
+// 建会话之前另有一道 assertDenyOnlyWritable：探到 session.append 缺失就在建会话前拦下，不留空会话。
+async function assertDenyOnlyWritable(
+  controller: NonNullable<HostCtx['sessionController']>,
+  dispatcherSessionId: string | undefined,
+): Promise<void> {
+  // 真机上每个 Session 都带 append；探针用派活会话（与本插件要写的那个 Session 同属一套实现）。
+  // 探不到（无派活会话 / 解析失败）就不阻断；若因此漏判（派活会话有 append 但新会话没有），
+  // 后路是建会话后的 applyDenyOnly：归档并整单失败（fail-closed，退化为建后归档而非建前拦截）。
+  if (dispatcherSessionId === undefined) return
+  let agent: ResolvedAgent['agent']
+  try {
+    agent = (await controller.resolveAgent?.(dispatcherSessionId))?.agent
+  } catch {
+    return
+  }
+  const session = (agent as { session?: { append?: unknown } } | undefined)?.session
+  if (session !== undefined && typeof session.append !== 'function') {
+    throw new SessionCreateError(
+      'host-missing',
+      'this harness exposes no session.append, so a restrictive dispatch cannot be made deny-only. No Session was made.',
+    )
+  }
+}
+
 async function applyDenyOnly(agent: unknown): Promise<string> {
   const session = (agent as { session?: { append?: unknown } } | undefined)?.session
   if (typeof session?.append !== 'function') {
     throw new SessionCreateError(
       'host-missing',
-      'this harness exposes no session.append, so an `auto` dispatch cannot be made deny-only.',
+      'this harness exposes no session.append, so this dispatch cannot be made deny-only.',
     )
   }
   try {
-    ;(session.append as (type: string, data: unknown) => unknown)('approval/policy', { policy: AUTO_APPROVAL_POLICY })
+    ;(session.append as (type: string, data: unknown) => unknown)('approval/policy', { policy: DENY_ONLY_APPROVAL_POLICY })
   } catch (error) {
     throw new SessionCreateError(
       'options-failed',
-      `the Session was made but its approval policy could not be set to "${AUTO_APPROVAL_POLICY}" (${reasonOf(error)}).`,
+      `the Session was made but its approval policy could not be set to "${DENY_ONLY_APPROVAL_POLICY}" (${reasonOf(error)}).`,
     )
   }
-  return AUTO_APPROVAL_POLICY
+  return DENY_ONLY_APPROVAL_POLICY
 }
 
 async function applyTeamMode(
@@ -798,7 +804,6 @@ async function recordFailedDispatch(
     failure: string
     preset?: string
     permission?: string
-    permissionOverriddenFrom?: string
     presetOverriddenFrom?: string
     team_mode?: boolean
     dispatcherSessionId?: string
@@ -814,9 +819,6 @@ async function recordFailedDispatch(
       promptHead: record.promptHead,
       ...(record.preset === undefined ? {} : { preset: record.preset }),
       ...(record.permission === undefined ? {} : { permission: record.permission }),
-      ...(record.permissionOverriddenFrom === undefined
-        ? {}
-        : { permissionOverriddenFrom: record.permissionOverriddenFrom }),
       ...(record.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: record.presetOverriddenFrom }),
       ...(record.team_mode === undefined ? {} : { team_mode: record.team_mode }),
       ...(record.dispatcherSessionId === undefined ? {} : { dispatcherSessionId: record.dispatcherSessionId }),
@@ -924,11 +926,8 @@ export async function createSessionIn(
   if (placementWorkspace === undefined && placementFolder === undefined) {
     throw new SessionCreateError('no-placement', 'give exactly one of folder or workspace; no Session was made.')
   }
-  const permissionFromConfig = merged.permissionFromConfig
-  // 受限档守卫落在合并之后：工具参数与配置文件给的都是同一个最终 permission，同一道闸。
-  const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig)
   // 缺省档的判定要在建会话之前做完：它决定这一单到底用 auto 还是全权限，也决定要不要 approval 服务。
-  const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote
+  const permissionNote = resolveDefaultPermission(ctx, options)
   // preset 在建会话之前就要定好：它写进会话 header，会话一开跑就不能再换。
   // 名字错、预设坏了都在这拦下，不建会话（比建完再归档干净）。
   // 选档先跑：拼写错误与坏预设都最先拦下，报错次序与改动前一致
@@ -962,6 +961,13 @@ export async function createSessionIn(
       'host-missing',
       'this harness has no approval service, so an `auto` dispatch cannot be made deny-only. No Session was made.',
     )
+  }
+  // 受限档（read-only / workspace-write）建好后也要把审批策略压成 never，靠 session.append 写。
+  // 探到宿主变体没有 session.append 就在建会话之前拦下，别建出一个带 ask、无人应答就整晚卡死的空会话。
+  const restrictiveRequested =
+    options.permission !== undefined && RESTRICTIVE_PERMISSIONS.includes(options.permission.toLowerCase())
+  if (restrictiveRequested) {
+    await assertDenyOnlyWritable(controller, targetDispatcherSessionId)
   }
   const { placement, text } = await resolvePlacement(ctx, placementFolder, placementWorkspace)
 
@@ -1026,8 +1032,9 @@ export async function createSessionIn(
   if (options.permission !== undefined) {
     try {
       const agent = await applyPermission(ctx, controller, sessionId, options.permission, opts.signal, opts.timeoutMs)
-      // auto 档必须在 /permission 之后紧跟一步：`/permission auto` 自己会把策略写成 ask，这一步把它压回 never。
-      if (options.permission === AUTO_PERMISSION) approvalPolicy = await applyDenyOnly(agent)
+      // auto 与受限档都必须在 /permission 之后紧跟一步：`/permission <档>` 自己会把策略写成 ask，
+      // 这一步把它压回 never。danger-full-access 本就不弹窗，不动它。
+      if (options.permission === AUTO_PERMISSION || restrictiveRequested) approvalPolicy = await applyDenyOnly(agent)
     } catch (error) {
       const archived = await archiveQuietly(ctx, sessionId)
       const tail = archived.ok
@@ -1043,9 +1050,6 @@ export async function createSessionIn(
         failure,
         ...(effectivePreset === 'standard' && options.preset === undefined ? {} : { preset: effectivePreset }),
         ...(options.permission === undefined ? {} : { permission: options.permission }),
-        ...(options.permissionOverriddenFrom === undefined
-          ? {}
-          : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
         ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
         ...(dispatcherBotId === undefined ? {} : { dispatcherBotId }),
@@ -1075,9 +1079,6 @@ export async function createSessionIn(
         failure,
         ...(effectivePreset === 'standard' && options.preset === undefined ? {} : { preset: effectivePreset }),
         ...(options.permission === undefined ? {} : { permission: options.permission }),
-        ...(options.permissionOverriddenFrom === undefined
-          ? {}
-          : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
         ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
         team_mode: true,
         ...(targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId }),
@@ -1095,9 +1096,6 @@ export async function createSessionIn(
   const applied: SessionOptions = {
     ...(preset === undefined ? {} : { preset }),
     ...(options.permission === undefined ? {} : { permission: options.permission }),
-    ...(options.permissionOverriddenFrom === undefined
-      ? {}
-      : { permissionOverriddenFrom: options.permissionOverriddenFrom }),
     ...(options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom }),
     ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
     ...(model === undefined ? {} : { model }),
@@ -1138,9 +1136,6 @@ export async function createSessionIn(
       promptHead: headOf(prompt, 200),
       ...(applied.preset === undefined ? {} : { preset: applied.preset }),
       ...(applied.permission === undefined ? {} : { permission: applied.permission }),
-      ...(applied.permissionOverriddenFrom === undefined
-        ? {}
-        : { permissionOverriddenFrom: applied.permissionOverriddenFrom }),
       ...(applied.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: applied.presetOverriddenFrom }),
       ...(applied.approvalPolicy === undefined ? {} : { approvalPolicy: applied.approvalPolicy }),
       ...(applied.model === undefined ? {} : { model: applied.model }),
@@ -1381,7 +1376,6 @@ export type DispatchRecord = {
   promptHead: string
   preset?: string
   permission?: string
-  permissionOverriddenFrom?: string
   presetOverriddenFrom?: string
   effort?: string
   team_mode?: boolean

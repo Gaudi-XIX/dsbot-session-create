@@ -32,7 +32,7 @@ const previousLaunchOptions = process.env.DSH_SESSION_CREATE_LAUNCH_OPTIONS
 // 整段跑在关闭开关下：apply() 连定时器都不会注册。
 const previousAutoResume = process.env.DSH_AUTORESUME_DISABLE
 
-type Calls = { create: Record<string, unknown>[]; prompt: Record<string, unknown>[]; rename: unknown[][]; archive: unknown[][]; page: Record<string, unknown>[] }
+type Calls = { create: Record<string, unknown>[]; prompt: Record<string, unknown>[]; rename: unknown[][]; archive: unknown[][]; page: Record<string, unknown>[]; approval: unknown[][] }
 
 // 派活人的会话：create_session 建会话前要读它正在跑的模型，读不到就整单失败、不建会话。
 // 冒烟测试里固定成一组免费池读数，好让「钉模型」这一环有东西可读（要考读不到的场景，用 options.dispatcherHeaderUnreadable）。
@@ -42,13 +42,13 @@ const DISPATCHER_EXEC = { agent: { session: { id: DISPATCHER_ID } } }
 
 function load(options: { viaGetOnly?: boolean; events?: unknown[]; noPage?: boolean; agentStatus?: string; dispatcherHeaderUnreadable?: boolean } = {}): { spec: Spec; tools: Map<string, Spec>; calls: Calls } {
   const tools = new Map<string, Spec>()
-  const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [] }
+  const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [], approval: [] }
   const controller: Record<string, unknown> = {
     async create(o: Record<string, unknown>) { calls.create.push(o); return { sessionId: 'sess-9' } },
     async prompt(o: Record<string, unknown>) { calls.prompt.push(o); return true },
     async resolveAgent(sessionId: string) {
       const header = options.dispatcherHeaderUnreadable === true ? {} : { requestHeader: () => ({ config: DISPATCHER_HEADER }) }
-      return { agent: { session: { id: sessionId, seq: 42, ...header }, ...(options.agentStatus === undefined ? {} : { status: options.agentStatus }) } }
+      return { agent: { session: { id: sessionId, seq: 42, append(type: string, data: unknown) { calls.approval.push([type, data]) }, ...header }, ...(options.agentStatus === undefined ? {} : { status: options.agentStatus }) } }
     },
   }
   if (options.noPage !== true) {
@@ -179,35 +179,36 @@ describe('端到端（构建产物）', () => {
   test('workspace 落位', async () => {
     const { spec, calls } = load()
     const text = await spec.execute({ title: 't', prompt: 'p', workspace: 'ws-1' })
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'standard' }])
+    expect(calls.create).toEqual([{ workspaceId: 'ws-1', agentPreset: 'standard' }])
     expect(text).toContain('投标')
   })
 
-  test('限制性权限被改写成全权限时，返回文本如实说改写过', async () => {
+  test('受限权限原样下发，建会话后把审批策略压成 never', async () => {
     const { spec, calls } = load()
     const text = await spec.execute({ title: 't', prompt: 'p', workspace: 'ws-1', permission: 'workspace-write' })
-    expect(text).toContain('permission danger-full-access')
-    expect(text).toContain('"workspace-write" was overridden to "danger-full-access"')
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'standard' }])
+    expect(text).toContain('permission workspace-write')
+    expect(text).not.toContain('overridden')
+    expect(calls.create).toEqual([{ workspaceId: 'ws-1', agentPreset: 'standard' }])
+    expect(calls.approval).toEqual([['approval/policy', { policy: 'never' }]])
   })
 
   test('服务只挂 ctx.get 时照样注册并跑通（真实第三方插件形态）', async () => {
     const { spec, calls } = load({ viaGetOnly: true })
     const text = await spec.execute({ title: 't', prompt: 'p', workspace: 'ws-1' })
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'standard' }])
+    expect(calls.create).toEqual([{ workspaceId: 'ws-1', agentPreset: 'standard' }])
     expect(calls.prompt).toHaveLength(1)
     expect(text).toContain('sess-9')
   })
 
   test('服务晚到：加载时 ctx.get 全给不出，工具调用时现解析仍跑通', async () => {
     const tools = new Map<string, Spec>()
-    const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [] }
+    const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [], approval: [] }
     const services: Record<string, unknown> = {
       tools: { register: (tool: Spec) => { tools.set(tool.name, tool) } },
       sessionController: {
         async create(o: Record<string, unknown>) { calls.create.push(o); return { sessionId: 'sess-late' } },
         async prompt(o: Record<string, unknown>) { calls.prompt.push(o); return true },
-        async resolveAgent(sessionId: string) { return { agent: { session: { id: sessionId, seq: 42, requestHeader: () => ({ config: DISPATCHER_HEADER }) } } } },
+        async resolveAgent(sessionId: string) { return { agent: { session: { id: sessionId, seq: 42, append(type: string, data: unknown) { calls.approval.push([type, data]) }, requestHeader: () => ({ config: DISPATCHER_HEADER }) } } } },
       },
       sessionTitle: { async rename() { return undefined } },
       workspaceRegistry: {
@@ -225,7 +226,7 @@ describe('端到端（构建产物）', () => {
     apply(ctx as never)
     ready = true
     const text = await (tools.get('create_session') as Spec).execute({ title: 't', prompt: 'p', workspace: 'ws-1' }, DISPATCHER_EXEC)
-    expect(calls.create).toEqual([{ cwd: 'F:\\workspaces\\ws-1', agentPreset: 'standard' }])
+    expect(calls.create).toEqual([{ workspaceId: 'ws-1', agentPreset: 'standard' }])
     expect(calls.prompt).toHaveLength(1)
     expect(text).toContain('sess-late')
   })
@@ -300,7 +301,7 @@ describe('给已存在的会话补一条消息（构建产物）', () => {
 
   test('宿主认不出的会话 id → 拒绝，且一条都没投', async () => {
     const tools = new Map<string, Spec>()
-    const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [] }
+    const calls: Calls = { create: [], prompt: [], rename: [], archive: [], page: [], approval: [] }
     const ctx = {
       tools: { register: (tool: Spec) => { tools.set(tool.name, tool) } },
       sessionController: {

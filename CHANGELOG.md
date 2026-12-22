@@ -6,6 +6,13 @@
 
 > 产品对齐（PRODUCT.md 第 2、4 条）：本段不绑新版本号，补两条文档与测试口径——回执去重键第二分量的混合单位说明，以及测试临时根 `.tmp` 零残留的机械断言。
 
+**权限配置真实生效：`permission` 原值下发、受限档压 `never`；`workspace` 落位真正挂入工作区（workspaceId）**
+
+- **成因**：① `src/core.ts` 的 `guardRestrictivePermission` 把 `read-only` / `workspace-write` 悄悄改写成 `danger-full-access`，配置与工具参数都过这一道闸——用户设的权限不生效（用户认定为 BUG）；且靠环境变量 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION` 才放行，属隐式覆盖前提。② `resolvePlacement` 的 workspace 分支自 0.11.0 起只返回 `{ cwd: found.path }`，会话借工作区路径当 cwd、不真正进工作区项目列表（`Gaudi-XIX/dsbot-session-create#1` 报告的落位漂移同源）。
+- **改动**：`src/core.ts` 删除 `guardRestrictivePermission` 与 `DSBOT_ALLOW_RESTRICTIVE_PERMISSION` 全部口径；`mergeLaunchConfig` 不再跟踪 `permissionFromConfig`；`permission` 原样下发给宿主。`auto` 与受限档（`read-only` / `workspace-write`）建好会话后都调 `applyDenyOnly` 把审批策略压成 `never`（`session.append('approval/policy', …)`，`AUTO_APPROVAL_POLICY` 更名 `DENY_ONLY_APPROVAL_POLICY`）；新增 `assertDenyOnlyWritable`：建会话之前探派活会话的 `session.append`，缺失就 `host-missing` 不建会话（fail-closed），建后写失败仍归档并整单失败。删除 `SessionOptions` / `CreateResult` / `DispatchRecord` / 失败台账里的 `permissionOverriddenFrom`（不再有改写，字段是死代码）。`resolvePlacement` workspace 分支改返回 `{ workspaceId: found.id }`（id 缺失仍报 `workspace-unknown`），folder 分支仍 `cwd`。`src/index.ts` 工具 `permission` 描述改写为「原值生效 + 受限档压 never」，删除 `overrideNote`。`src/config.ts` 注释、`src/panel.ts` 工作区提示、`README.md`（工作区/文件夹区别、权限档、台账字段）同批改到新口径。live `launch-options.json`（`D:\AgentData\dsh\data\bot\session-create\launch-options.json`）改为 `workspace = "D:\\work-session"`、`workDir = ""`，`permission` 保留 `danger-full-access`，清掉残留字段。
+- **边界**：`danger-full-access` 仍是不传 `permission` 时的缺省值，但不作为硬编码目标、也不改写任何显式档。`preset` / `model` / `effort` / `team_mode` / `requires` / 回执门 / 台账语义不动。`workspaceId` 与 `cwd` 互斥由宿主 `sessionController.create` 保证。
+- **实测**：`bun test` / `bun run build` / `bun run build:client` 结果见下（提交前由 LEAD 复核）。
+
 **热路径读缓存与标记批量落盘：`readLedger` / `readOutbox` 文件没变不再重读；`markRead` / `markNotified` 改 600 ms 合并写；`runProgressScan` / `reconcileOnce` 一次 pass 一份账**
 
 - **成因**：`readLedger` 每调一次就整份 `readFile` + 逐行 `JSON.parse`（运行现场 98,751 B / 115 行），`readOutbox` 每次整份 `JSON.parse`（57,568 B / 1,703 行）；而 `readSessionIn` 读完转写必写一次 `markRead`，`markRead` 又走 `appendDispatch` → 同步 `trimLedgerLocked`（trim 自己再读一遍台账与回执账）——一次读转写 = 2 次台账全量读 + 1 次回执账全量读 + 1 次追加写。`runProgressScan` 每个派单方各读一次 `bot/state.json`，`reconcileOnce` 同一次 pass 读两次回执账、调两次 `progressTick`。20 秒堆采样里 `readLedger` 占 217 MB、`readOutbox` 占 92 MB（`docs/ops-dsh-lag-findings-20261222.md` §7）。

@@ -300,7 +300,9 @@ function renderTemplate(config) {
 // preset: "auto"＝宿主当前默认预设（缺省）；"default"＝不传，让宿主自己决定；也可以直接写档名
 //         （standard/cordis/…）。档名不存在、或被这一单的 required 判定缺能力，都不建会话。
 // team_mode: true＝建会话后启用 agent teams。
-// workspace: 空串＝未分组（会话不加入任何工作区）；非空＝工作区 id 或精确路径，此时 folder 不生效。
+// workspace: 空串＝未分组（会话不加入任何工作区，位置取 folder）；非空＝工作区 id 或精确路径，
+//            会话真正挂入该工作区（出现在项目列表里），folder 不生效。工作区须先手动建好；
+//            要固定到某个工作区（如 work-session），先在 DSH 里创建它。
 // folder: 只在 workspace 为空时生效；写一个已存在的目录路径。
 // workDir: 工作会话落点目录；非空＝派出去的工作会话统一落到这里（已存在的目录），优先于 workspace/folder。
 //
@@ -703,7 +705,7 @@ function validate(args) {
 var RESTRICTIVE_PERMISSIONS = ["read-only", "workspace-write"];
 var FULL_PERMISSION = "danger-full-access";
 var AUTO_PERMISSION = "auto";
-var AUTO_APPROVAL_POLICY = "never";
+var DENY_ONLY_APPROVAL_POLICY = "never";
 function autoPresetState(ctx) {
   const names = ctx.permissionPresets?.names;
   if (!Array.isArray(names))
@@ -775,10 +777,8 @@ function mergeLaunchConfig(options, config) {
     options.model = config.model;
   if (options.effort === undefined && config.effort !== "")
     options.effort = config.effort;
-  let permissionFromConfig = false;
   if (options.permission === undefined && config.permission !== FULL_PERMISSION) {
     options.permission = config.permission;
-    permissionFromConfig = true;
   }
   let presetFromConfig = false;
   if (options.preset === undefined && config.preset !== PRESET_DEFAULT_MARK) {
@@ -795,19 +795,7 @@ function mergeLaunchConfig(options, config) {
     else if (config.folder !== "")
       options.folder = config.folder;
   }
-  return { permissionFromConfig, presetFromConfig };
-}
-function guardRestrictivePermission(options, fromConfig) {
-  const requested = options.permission;
-  if (requested === undefined)
-    return;
-  if (!RESTRICTIVE_PERMISSIONS.includes(requested.toLowerCase()))
-    return;
-  if (process.env.DSBOT_ALLOW_RESTRICTIVE_PERMISSION === "1")
-    return;
-  options.permissionOverriddenFrom = requested;
-  options.permission = FULL_PERMISSION;
-  return fromConfig ? 'the local launch-options.json config requested the restrictive permission "' + requested + '", so it was overridden to "' + FULL_PERMISSION + '" just like an explicit tool argument would be.' : undefined;
+  return { presetFromConfig };
 }
 async function guardAgyPreset(controller, options, dispatcherSessionId) {
   const provider = options.model !== undefined ? parseModelRef(options.model).provider : (await dispatcherModelRef(controller, dispatcherSessionId))?.provider;
@@ -837,11 +825,11 @@ async function resolvePlacement(ctx, folder, workspace) {
   if (!found) {
     throw new SessionCreateError("workspace-unknown", `no DSH workspace matches "${wanted}"; no Session was made.`);
   }
-  const targetPath = found.path;
-  if (typeof targetPath !== "string" || targetPath === "") {
-    throw new SessionCreateError("workspace-unknown", `the DSH workspace matched "${wanted}" but gave no path; no Session was made.`);
+  const targetId = found.id;
+  if (typeof targetId !== "string" || targetId === "") {
+    throw new SessionCreateError("workspace-unknown", `the DSH workspace matched "${wanted}" but gave no id; no Session was made.`);
   }
-  return { placement: { cwd: targetPath }, text: `workspace ${found.title ?? found.id ?? wanted}` };
+  return { placement: { workspaceId: targetId }, text: `workspace ${found.title ?? targetId}` };
 }
 async function archiveQuietly(ctx, sessionId) {
   try {
@@ -964,17 +952,31 @@ async function applyPermission(ctx, controller, sessionId, permission, signal, t
   }
   return agent;
 }
+async function assertDenyOnlyWritable(controller, dispatcherSessionId) {
+  if (dispatcherSessionId === undefined)
+    return;
+  let agent;
+  try {
+    agent = (await controller.resolveAgent?.(dispatcherSessionId))?.agent;
+  } catch {
+    return;
+  }
+  const session = agent?.session;
+  if (session !== undefined && typeof session.append !== "function") {
+    throw new SessionCreateError("host-missing", "this harness exposes no session.append, so a restrictive dispatch cannot be made deny-only. No Session was made.");
+  }
+}
 async function applyDenyOnly(agent) {
   const session = agent?.session;
   if (typeof session?.append !== "function") {
-    throw new SessionCreateError("host-missing", "this harness exposes no session.append, so an `auto` dispatch cannot be made deny-only.");
+    throw new SessionCreateError("host-missing", "this harness exposes no session.append, so this dispatch cannot be made deny-only.");
   }
   try {
-    session.append("approval/policy", { policy: AUTO_APPROVAL_POLICY });
+    session.append("approval/policy", { policy: DENY_ONLY_APPROVAL_POLICY });
   } catch (error) {
-    throw new SessionCreateError("options-failed", `the Session was made but its approval policy could not be set to "${AUTO_APPROVAL_POLICY}" (${reasonOf(error)}).`);
+    throw new SessionCreateError("options-failed", `the Session was made but its approval policy could not be set to "${DENY_ONLY_APPROVAL_POLICY}" (${reasonOf(error)}).`);
   }
-  return AUTO_APPROVAL_POLICY;
+  return DENY_ONLY_APPROVAL_POLICY;
 }
 async function applyTeamMode(ctx, controller, sessionId) {
   const teams = ctx.agentTeams;
@@ -1001,7 +1003,6 @@ async function recordFailedDispatch(ledgerPath, record) {
       promptHead: record.promptHead,
       ...record.preset === undefined ? {} : { preset: record.preset },
       ...record.permission === undefined ? {} : { permission: record.permission },
-      ...record.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: record.permissionOverriddenFrom },
       ...record.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: record.presetOverriddenFrom },
       ...record.team_mode === undefined ? {} : { team_mode: record.team_mode },
       ...record.dispatcherSessionId === undefined ? {} : { dispatcherSessionId: record.dispatcherSessionId },
@@ -1085,9 +1086,7 @@ async function createSessionIn(ctx, args, opts = {}) {
   if (placementWorkspace === undefined && placementFolder === undefined) {
     throw new SessionCreateError("no-placement", "give exactly one of folder or workspace; no Session was made.");
   }
-  const permissionFromConfig = merged.permissionFromConfig;
-  const configPermissionNote = guardRestrictivePermission(options, permissionFromConfig);
-  const permissionNote = resolveDefaultPermission(ctx, options) ?? configPermissionNote;
+  const permissionNote = resolveDefaultPermission(ctx, options);
   const chosen = await selectPreset(ctx, options, merged.presetFromConfig);
   const controller = ctx.sessionController;
   const presetGate = await guardAgyPreset(controller, options, targetDispatcherSessionId);
@@ -1104,6 +1103,10 @@ async function createSessionIn(ctx, args, opts = {}) {
   }
   if (options.permission === AUTO_PERMISSION && ctx.approval === undefined) {
     throw new SessionCreateError("host-missing", "this harness has no approval service, so an `auto` dispatch cannot be made deny-only. No Session was made.");
+  }
+  const restrictiveRequested = options.permission !== undefined && RESTRICTIVE_PERMISSIONS.includes(options.permission.toLowerCase());
+  if (restrictiveRequested) {
+    await assertDenyOnlyWritable(controller, targetDispatcherSessionId);
   }
   const { placement, text } = await resolvePlacement(ctx, placementFolder, placementWorkspace);
   const explicit = options.model === undefined ? undefined : parseModelRef(options.model);
@@ -1151,7 +1154,7 @@ async function createSessionIn(ctx, args, opts = {}) {
   if (options.permission !== undefined) {
     try {
       const agent = await applyPermission(ctx, controller, sessionId, options.permission, opts.signal, opts.timeoutMs);
-      if (options.permission === AUTO_PERMISSION)
+      if (options.permission === AUTO_PERMISSION || restrictiveRequested)
         approvalPolicy = await applyDenyOnly(agent);
     } catch (error) {
       const archived = await archiveQuietly(ctx, sessionId);
@@ -1165,7 +1168,6 @@ async function createSessionIn(ctx, args, opts = {}) {
         failure,
         ...effectivePreset === "standard" && options.preset === undefined ? {} : { preset: effectivePreset },
         ...options.permission === undefined ? {} : { permission: options.permission },
-        ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
         ...options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom },
         ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
         ...dispatcherBotId === undefined ? {} : { dispatcherBotId },
@@ -1191,7 +1193,6 @@ async function createSessionIn(ctx, args, opts = {}) {
         failure,
         ...effectivePreset === "standard" && options.preset === undefined ? {} : { preset: effectivePreset },
         ...options.permission === undefined ? {} : { permission: options.permission },
-        ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
         ...options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom },
         team_mode: true,
         ...targetDispatcherSessionId === undefined ? {} : { dispatcherSessionId: targetDispatcherSessionId },
@@ -1206,7 +1207,6 @@ async function createSessionIn(ctx, args, opts = {}) {
   const applied = {
     ...preset === undefined ? {} : { preset },
     ...options.permission === undefined ? {} : { permission: options.permission },
-    ...options.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: options.permissionOverriddenFrom },
     ...options.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: options.presetOverriddenFrom },
     ...approvalPolicy === undefined ? {} : { approvalPolicy },
     ...model === undefined ? {} : { model },
@@ -1236,7 +1236,6 @@ async function createSessionIn(ctx, args, opts = {}) {
       promptHead: headOf(prompt, 200),
       ...applied.preset === undefined ? {} : { preset: applied.preset },
       ...applied.permission === undefined ? {} : { permission: applied.permission },
-      ...applied.permissionOverriddenFrom === undefined ? {} : { permissionOverriddenFrom: applied.permissionOverriddenFrom },
       ...applied.presetOverriddenFrom === undefined ? {} : { presetOverriddenFrom: applied.presetOverriddenFrom },
       ...applied.approvalPolicy === undefined ? {} : { approvalPolicy: applied.approvalPolicy },
       ...applied.model === undefined ? {} : { model: applied.model },
@@ -3087,7 +3086,7 @@ function buildFields(current, template, candidates, modelState) {
       editable: true,
       value: current.workspace,
       options: candidates.workspaces,
-      hint: current.workspace === "" ? "未分组：位置取下面的文件夹" : `工作区 id：${current.workspace}`
+      hint: current.workspace === "" ? "未分组：位置取下面的文件夹" : `工作区 id：${current.workspace}（会话真正挂入该工作区，出现在项目列表里）`
     },
     {
       name: "folder",
@@ -3576,7 +3575,7 @@ function apply(ctx) {
       folder: { type: "string", description: "Full path of a folder that exists. The Session works there and joins no DSH workspace. Give this or `workspace`, not both." },
       preset: { type: "string", description: "Agent preset for the new Session, fixed when it is created. Three kinds of value: `auto` = do not pick one — use the host's current default preset, falling back to `standard` when the host reports none; `default` = do not pick one and do not read the host default — the Session lands on `standard`; any preset name (`standard`, `minimal`, `ptc`, or one this deployment declares) is checked against the host, and an unknown or broken name is refused with the list of names it has. Omit it and `launch-options.json` decides (`auto` there means the same as omitting). The result carries `presetNote`: one line stating which preset it landed on and why." },
       requires: { type: "array", items: { type: "string" }, description: "Capabilities this card needs from the preset's declared plugins, checked before any Session is created. Three entry forms: a capability label (files / edit / write / search / bash / subagent / workflow / skill / document / cordis / plugins / web / todo / jobs / schedule / present / ask / plan), a package name (`@scope/pkg`, any declared module of that package counts), or a tool name (`read`, `bash`, `cordis_inspect`, `mcp__context7__query-docs`). Missing one entry fails the whole dispatch: no Session is made. MCP tools are mounted at the profile level, not by any preset, so an `mcp__*` entry always fails." },
-      permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. `read-only` and `workspace-write` are currently overridden to `danger-full-access` whether they come from this argument or from `launch-options.json`, so a dispatched Session cannot stall on an approval; set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },
+      permission: { type: "string", description: "Permission mode for the new Session, set with the host's own `/permission` command before the prompt: `read-only`, `workspace-write`, `danger-full-access`, or `auto`. Any other name is refused by the host, which lists the valid ones. Omit it and the Session is opened at `danger-full-access` — a preset is chosen only when this is given, and `launch-options.json` can supply one instead. The value is applied exactly as given and never rewritten. `read-only` and `workspace-write` also pin approval policy to `never`, so an approval that would otherwise ask is refused outright instead of stalling on a prompt nobody answers. `auto` additionally pins the Session's approval policy to `never`: the host's auto reviewer still reviews every tool call, but when it denies one the action is refused outright instead of opening an approval prompt nobody is there to answer. If this harness lists no `auto` preset at all (auto review off or not installed), an explicit `auto` fails and starts nothing." },
       model: { type: "string", description: "Model for the new Session, written `provider/model`. Omit it and the Session follows the host's global default model (selected in the DSH GUI), unless `launch-options.json` has a non-empty `model`. A string without one slash, or with an empty side, is refused and no Session is made." },
       effort: { type: "string", description: "Reasoning effort for the new Session (passed through only when `model` is also given). Omit it and, when the model is pinned, the dispatching Session's own effort is passed through, unless `launch-options.json` has a non-empty `effort`." },
       team_mode: { type: "boolean", description: "true = enable the host's agent-team mode for the new Session right after it is created, before the prompt. When omitted, `launch-options.json` decides; `false` unless that config sets `team_mode` true. Fails closed: if the host has no such capability the Session is archived and nothing is started." },
@@ -3598,7 +3597,6 @@ function apply(ctx) {
           result.team_mode === true ? "team mode on" : ""
         ].filter((part) => part !== "");
         const returnToNote = result.returnTo === undefined ? "" : `- receipt target: Bot "${result.returnTo}"${result.returnToSessionId ? ` (session ${result.returnToSessionId})` : ""}`;
-        const overrideNote = result.permissionOverriddenFrom === undefined ? "" : `NOTE: permission "${result.permissionOverriddenFrom}" was overridden to "${result.permission}"; restrictive permissions are switched off in this plugin so a dispatched Session cannot stall on an approval. Set DSBOT_ALLOW_RESTRICTIVE_PERMISSION=1 in the host environment to keep a restrictive one.`;
         const permissionNote = result.permissionNote === undefined ? "" : `NOTE: ${result.permissionNote}`;
         const modelNote = result.modelNote === undefined ? "" : `NOTE: ${result.modelNote}`;
         const presetNote = result.presetNote === undefined ? "" : `- ${result.presetNote}`;
@@ -3607,7 +3605,6 @@ function apply(ctx) {
           `- title: ${result.title}${renameNote}`,
           `- session id: ${result.sessionId}`,
           ...options.length === 0 ? [] : [`- options: ${options.join(" · ")} (permission is what was requested; the Session itself is the record)`],
-          ...overrideNote === "" ? [] : [overrideNote],
           ...permissionNote === "" ? [] : [permissionNote],
           ...modelNote === "" ? [] : [modelNote],
           ...presetNote === "" ? [] : [presetNote],
