@@ -37,6 +37,8 @@ type Scenario = {
   statuses?: Record<string, unknown>
   /** 这些会话在宿主那里已经解析不出来（被销毁）。 */
   gone?: string[]
+  /** 这些会话在宿主那里解析为 undefined（会话文件已经不在了）。 */
+  resolveUndefined?: string[]
   /** 派活方会话已被销毁（resolveAgent 返回 error）。 */
   dispatcherGone?: boolean
   /** 宿主拒收这条提示词。 */
@@ -136,6 +138,7 @@ function harness(name: string, scenario: Scenario = {}, paths: { botStatePath?: 
       resolvedIds.push(sessionId)
       if (sessionId === 'chief-1' && scenario.dispatcherGone === true) return { error: { message: 'no such Session' } }
       if (scenario.gone?.includes(sessionId) === true) return { error: { message: 'no such Session' } }
+      if (scenario.resolveUndefined?.includes(sessionId) === true) return undefined
       const status =
         sessionId === 'chief-1'
           ? 'running'
@@ -1108,6 +1111,75 @@ describe('完成回执：落盘与重启补投（receipt outbox）', () => {
     const remaining = h.timers.slice(firedAt + 1).filter(timer => !timer.cancelled)
     expect(remaining).toHaveLength(1)
     expect(remaining[0].ms).toBe(30 * 60_000)
+  })
+
+  // 2026-12-22 CPU 放大：pending deadline watch 每分钟查一次，原实现在 dueAt 判断前先 resolveAgent（firstBusyChild 里还有一次），
+  // 每次空转都把宿主 session-persistence-jsonl 拖进 stat→findLog 全目录扫描。未到期只许读账，到期才解析会话。
+  test('deadline watch：未到 dueAt 不做 resolveAgent，到点才解析并升级', async () => {
+    const h = harness('deadline-before-due')
+    await seed(h.ledgerPath)
+    await writeOutbox(
+      h.outboxPath,
+      enqueueDeadline([], {
+        sessionId: 'sess-1',
+        mark: '',
+        endTime: 2_060_000,
+        status: 'pending',
+        attempts: 0,
+        createdAt: 2_000_000,
+        deadline: { dueAt: 2_060_000, intervalMs: 60_000 },
+      }),
+    )
+
+    // 首轮 reconcile 会顺带跑一次进度扫描（那一路自己探台账）；跑完 nextScanAt 推到 30 分钟后，再清空探针计数。
+    await h.notifier.reconcile()
+    h.resolvedIds.length = 0
+
+    const beforeDue = await h.notifier.reconcile()
+    expect(beforeDue.pending).toBe(1)
+    expect(h.prompts).toHaveLength(0)
+    expect(h.resolvedIds).toEqual([])
+
+    h.tick(60_000)
+    const atDue = await h.notifier.reconcile()
+    expect(atDue.delivered).toBe(1)
+    expect(h.resolvedIds).toContain('sess-1')
+    expect(h.prompts).toHaveLength(1)
+    expect((h.prompts[0].content as { text: string }[])[0].text).toContain('超时请人介入')
+  })
+
+  // 实盘 2026-12-18 的旧账：dueAt 早过了约 100 小时，sessions 目录里连会话文件都没有。
+  // resolveAgent 解析不出来时不许当「非 idle」（那会永远 pending、每分钟再解析一次），按孤儿同一口径有限次收口。
+  test('deadline watch：到期但会话已解析不出来 → 不永久 pending，按上限收口 record-gone', async () => {
+    const h = harness('deadline-expired-gone', { resolveUndefined: ['sess-1'] })
+    await seed(h.ledgerPath)
+    await writeOutbox(
+      h.outboxPath,
+      enqueueDeadline([], {
+        sessionId: 'sess-1',
+        mark: '',
+        endTime: 1_940_000,
+        status: 'pending',
+        attempts: 0,
+        createdAt: 1_900_000,
+        deadline: { dueAt: 1_940_000, intervalMs: 60_000 },
+      }),
+    )
+
+    // 首轮 reconcile 会顺带跑一次进度扫描；此后每条检查都解析不出 sess-1，按上限累计到 record-gone。
+    for (let round = 0; round < ORPHAN_WATCH_MAX_CHECKS - 1; round += 1) {
+      const report = await h.notifier.reconcile()
+      expect(report.pending).toBe(1)
+      expect((await readOutbox(h.outboxPath))[0].status).toBe('pending')
+    }
+
+    const last = await h.notifier.reconcile()
+    expect(last.closed).toBe(1)
+    expect(last.pending).toBe(0)
+    const entries = await readOutbox(h.outboxPath)
+    expect(entries[0].status).toBe('abandoned')
+    expect(entries[0].abandonedReason).toBe('record-gone')
+    expect(h.prompts).toHaveLength(0)
   })
 
   // 台账里没有这一单 = 孤儿 watch：查满 ORPHAN_WATCH_MAX_CHECKS 次就以 record-gone 关账，

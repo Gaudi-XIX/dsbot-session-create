@@ -3126,17 +3126,21 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   }
 
   /**
-   * 孤儿 watch：台账里已经没有这一单了（不是读失败），没有标题、也没有可以叫醒的派活方，
-   * 它唯一还能等的是「那一行重新出现」。给有限次检查（每次一个检查间隔）就关账：
-   * 否则它会变成一个永远续排的 60 秒定时器，账上这条 pending 也永不出清。
+   * 有界收口：台账里已经没有这一单（不是读失败），或宿主已经解析不出这个会话（会话文件被清掉）。
+   * 两种情形都没有标题、也没有可以叫醒的派活方，它唯一还能等的是「那一行重新出现 / 会话重新可解析」。
+   * 给有限次检查（每次一个检查间隔）就关账：否则它会变成一个永远续排的 60 秒定时器，账上这条 pending 也永不出清。
    */
-  async function settleOrphanWatch(entry: ReceiptEntry): Promise<'closed' | 'pending'> {
+  async function settleOrphanWatch(entry: ReceiptEntry, cause: 'record-missing' | 'session-gone' = 'record-missing'): Promise<'closed' | 'pending'> {
     const attempts = attemptsOf(entry)
-    // 这一次检查本身就是第 attempts + 1 次：查满 ORPHAN_WATCH_MAX_CHECKS 次仍看不到这一单就收账，
+    // 这一次检查本身就是第 attempts + 1 次：查满 ORPHAN_WATCH_MAX_CHECKS 次仍看不到这一单 / 解析不出这个会话就收账，
     // 否则这条 watch 永远续排，退化成一条只为孤儿账活着的定时器。
     // 定时器本身此刻未必只装着它：进度扫描的候选也算债（见 `armFromOutbox` 的三条件）。
     if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
-      log(`the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`)
+      log(
+        cause === 'session-gone'
+          ? `the deadline watch for ${entry.sessionId} still cannot resolve its Session after ${attempts + 1} checks; closing it (record-gone).`
+          : `the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`,
+      )
       await closeWatch(entry.sessionId, { status: 'abandoned', closedAt: now(), abandonedReason: 'record-gone' })
       return 'closed'
     }
@@ -3162,9 +3166,10 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
   /**
    * deadline watch 的每次只读检查（到期升级除外）：
    * ① 台账已 notifiedAt 或同会话 receipt 已收口 → 收掉 watch；
-   * ② 宿主报它还在跑（非 idle / 自己派的活没停）→ 续排，不打扰；
-   * ③ 未到 dueAt → 续排；
+   * ② 未到 dueAt → 续排（先判它：watch 每 deadlineCheckMs 查一次，提前 resolveAgent 会把宿主会话存储拖进全目录扫描）；
+   * ③ 宿主报它还在跑（非 idle / 自己派的活没停）→ 续排，不打扰；
    * ④ 到了 dueAt 仍未收口 → 向派活方投一次「超时请人介入」，标 escalated 并关闭；投不出去按退避重试（复用 maxAttempts 上限）。
+   * 到期后宿主解析不出这个会话（会话文件已不在）→ 按孤儿同一口径有限次收口（record-gone），不空转。
    * 台账里已经没有这一单（且不是读失败）→ 走 settleOrphanWatch，有限次后以 record-gone 关账。
    * 返回 closed = watch 已终态；escalated = 本次把人叫醒了；pending = 还要再查。
    */
@@ -3194,14 +3199,22 @@ export function createDispatchNotifier(deps: NotifierDeps = {}): DispatchNotifie
       log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`)
       return 'pending'
     }
+    // 未到 dueAt 之前只读账，不碰宿主：pending watch 每 deadlineCheckMs 查一次，提前 resolveAgent（firstBusyChild 里还有一次）
+    // 会把宿主会话存储拖进 stat→findLog 全目录扫描，主进程单核跑满（2026-12-22 的 CPU 放大事故）。
+    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY
+    if (now() < dueAt) return 'pending'
     const controller = deps.controllerOf?.()
     if (typeof controller?.resolveAgent !== 'function' || typeof controller?.prompt !== 'function') return 'pending'
     const resolved = await resolveQuietly(controller, sessionId)
-    if (resolved?.agent?.status !== 'idle') return 'pending'
+    // 宿主解析不出来 = 这个会话在盘上已经没了（实盘 2026-12-18 的旧账就是这种）：不能当「还在跑」，
+    // 否则每 deadlineCheckMs 都 resolveAgent 一次、且永远 pending。按孤儿同一口径有限次收口。
+    if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
+      return settleOrphanWatch(entry, 'session-gone')
+    }
+    if (resolved.agent.status !== 'idle') return 'pending'
+    // 只有确认 idle 才看它自己派的活；非 idle 时多解析子会话只是白烧 CPU。
     const waitingOn = await firstBusyChild(sessionId, controller)
     if (waitingOn !== undefined) return 'pending'
-    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY
-    if (now() < dueAt) return 'pending'
 
     // 到期升级：向派活方（缺派活方 id 时沿 returnTo 找）投一次请人介入。
     const dispatching = await resolveDispatcherTarget(record, botStateOpts)

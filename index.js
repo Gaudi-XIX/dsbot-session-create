@@ -3053,10 +3053,10 @@ function createDispatchNotifier(deps = {}) {
       log(`the deadline watch for ${sessionId} could not be closed on the receipt outbox (${reasonOf(error)}).`);
     }
   }
-  async function settleOrphanWatch(entry) {
+  async function settleOrphanWatch(entry, cause = "record-missing") {
     const attempts = attemptsOf(entry);
     if (attempts + 1 >= ORPHAN_WATCH_MAX_CHECKS) {
-      log(`the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`);
+      log(cause === "session-gone" ? `the deadline watch for ${entry.sessionId} still cannot resolve its Session after ${attempts + 1} checks; closing it (record-gone).` : `the deadline watch for ${entry.sessionId} has no line on the dispatch ledger after ${attempts + 1} checks; closing it (record-gone).`);
       await closeWatch(entry.sessionId, { status: "abandoned", closedAt: now(), abandonedReason: "record-gone" });
       return "closed";
     }
@@ -3093,17 +3093,20 @@ function createDispatchNotifier(deps = {}) {
       log(`the receipt outbox could not be read while checking the deadline watch for ${sessionId} (${reasonOf(error)}).`);
       return "pending";
     }
+    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY;
+    if (now() < dueAt)
+      return "pending";
     const controller = deps.controllerOf?.();
     if (typeof controller?.resolveAgent !== "function" || typeof controller?.prompt !== "function")
       return "pending";
     const resolved = await resolveQuietly(controller, sessionId);
-    if (resolved?.agent?.status !== "idle")
+    if (resolved === undefined || resolved.error !== undefined || resolved.agent === undefined) {
+      return settleOrphanWatch(entry, "session-gone");
+    }
+    if (resolved.agent.status !== "idle")
       return "pending";
     const waitingOn = await firstBusyChild(sessionId, controller);
     if (waitingOn !== undefined)
-      return "pending";
-    const dueAt = entry.deadline?.dueAt ?? Number.POSITIVE_INFINITY;
-    if (now() < dueAt)
       return "pending";
     const dispatching = await resolveDispatcherTarget(record, botStateOpts);
     let dispatcher = dispatching.sessionId;
