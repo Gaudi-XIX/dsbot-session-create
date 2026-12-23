@@ -72,7 +72,7 @@ const MESSAGE_DESCRIPTION = [
   'An idle Session (its turn has finished) always gets the message queued into the same Session (mode "queue"), whether or not its last message carries a terminal mark and whether or not the dispatch ledger still lists it in flight. A terminal mark only says which receipt goes upstream; it never decides whether this Session may be continued.',
   'After sending, end your turn: when the target Session finishes, its terminal receipt arrives by itself, so there is no need to read the transcript just to confirm this message was received.',
   'A session id this harness does not know is refused and nothing is sent; the call reports what it actually did.',
-  'Read what the Session did with it afterwards using read_session_transcript.',
+  'Only read the transcript when you need the content or the user explicitly asks for it.',
 ].join(' ')
 
 const READ_DESCRIPTION = [
