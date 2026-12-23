@@ -2930,6 +2930,33 @@ function hostSourceOf(host) {
     agentTeams: serviceOf(host, "agentTeams")
   };
 }
+function hostDefaultsOf(host) {
+  const state = {};
+  try {
+    const registry = serviceOf(host, "agentPresets");
+    const value = registry?.defaultId;
+    if (typeof value === "string" && value.trim() !== "")
+      state.preset = value.trim();
+  } catch {}
+  try {
+    const registry = serviceOf(host, "permissionPresets");
+    const direct = registry?.defaultPreset;
+    let value = typeof direct === "string" && direct.trim() !== "" ? direct.trim() : undefined;
+    if (value === undefined && typeof registry?.catalog === "function") {
+      const catalog = asPlainObject(registry.catalog());
+      if (typeof catalog?.defaultPreset === "string" && catalog.defaultPreset.trim() !== "")
+        value = catalog.defaultPreset.trim();
+    }
+    if (value !== undefined)
+      state.permission = value;
+  } catch {}
+  try {
+    const teams = serviceOf(host, "agentTeams");
+    if (typeof teams?.defaultEnabled === "boolean")
+      state.teamMode = teams.defaultEnabled;
+  } catch {}
+  return state;
+}
 function launchOptionsPath(env, home) {
   const override = env[LAUNCH_OPTIONS_ENV]?.trim();
   if (override)
@@ -3104,7 +3131,7 @@ function presetFieldOptions(presets) {
   const taken = new Set(specials.map((option) => option.value));
   return [...specials, ...presets.filter((option) => !taken.has(option.value))];
 }
-function buildFields(current, template, candidates, modelState) {
+function buildFields(current, template, candidates, modelState, hostDefaults) {
   const effortOptions = candidates.efforts[current.model] ?? [];
   const defaultModel = modelState.defaultModel !== "" ? modelState.defaultModel : template.model;
   const defaultEffort = modelState.defaultEffort !== "" ? modelState.defaultEffort : template.effort;
@@ -3131,7 +3158,7 @@ function buildFields(current, template, candidates, modelState) {
       editable: true,
       value: current.permission,
       options: candidates.permissions,
-      hint: `宿主当前默认：${template.permission}`
+      hint: hostDefaults.permission === undefined ? "未读到宿主当前默认权限档" : `宿主当前默认：${hostDefaults.permission}`
     },
     {
       name: "preset",
@@ -3139,14 +3166,14 @@ function buildFields(current, template, candidates, modelState) {
       editable: true,
       value: current.preset,
       options: presetFieldOptions(candidates.presets),
-      hint: `宿主当前默认：${template.preset}`
+      hint: hostDefaults.preset === undefined ? "未读到宿主当前默认档（auto 时兜底 standard）" : `宿主当前默认：${hostDefaults.preset}`
     },
     {
       name: "team_mode",
       kind: "boolean",
       editable: true,
       value: current.team_mode,
-      hint: template.team_mode ? "宿主当前默认：开" : "宿主当前默认：关"
+      hint: hostDefaults.teamMode === undefined ? "未读到宿主当前默认" : `宿主当前默认：${hostDefaults.teamMode ? "开" : "关"}`
     },
     {
       name: "allowVariableWorkspace",
@@ -3196,6 +3223,7 @@ async function readSnapshot(host, extra = {}) {
   const permissionState = permissionCandidates(host);
   const workspaceState = workspaceCandidates(host);
   const modelState = await modelCandidates(host);
+  const hostDefaults = hostDefaultsOf(host);
   const candidates = {
     presets: presetOptionsOf(presetState.presets),
     permissions: permissionState.options,
@@ -3217,7 +3245,7 @@ async function readSnapshot(host, extra = {}) {
   const snapshot = {
     current,
     template,
-    fields: buildFields(current, template, candidates, modelState),
+    fields: buildFields(current, template, candidates, modelState, hostDefaults),
     candidates,
     sources,
     failures: modelState.failures

@@ -142,6 +142,15 @@ type ModelState = {
   source: SourceMark
 }
 
+// 标了「宿主当前默认」的字段，其值必须来自宿主此刻的服务：
+// preset 的模板初值恒为 auto（是哨兵，不是宿主默认档）；permission/team_mode 读不到时模板会回落内置默认。
+// 这里单独读宿主真实默认；读不到/类型不对/抛错记 undefined，hint 不拿回落值冒充。
+type HostDefaultsState = {
+  preset?: string
+  permission?: string
+  teamMode?: boolean
+}
+
 // 表单只有一个字段子集，给 64 KiB 余量；超过即 413，不把请求体读进内存。
 const BODY_LIMIT_BYTES = 64 * 1024
 
@@ -161,6 +170,36 @@ function hostSourceOf(host: PanelHostCtx): HostDefaultsSource {
     permissionPresets: serviceOf(host, 'permissionPresets'),
     agentTeams: serviceOf(host, 'agentTeams'),
   } as HostDefaultsSource
+}
+
+function hostDefaultsOf(host: PanelHostCtx): HostDefaultsState {
+  const state: HostDefaultsState = {}
+  try {
+    const registry = serviceOf(host, 'agentPresets') as { defaultId?: unknown } | undefined
+    const value = registry?.defaultId
+    if (typeof value === 'string' && value.trim() !== '') state.preset = value.trim()
+  } catch {
+    // 宿主 getter 抛错：按「读不到」处理
+  }
+  try {
+    const registry = serviceOf(host, 'permissionPresets') as { defaultPreset?: unknown; catalog?: () => unknown } | undefined
+    const direct = registry?.defaultPreset
+    let value: string | undefined = typeof direct === 'string' && direct.trim() !== '' ? direct.trim() : undefined
+    if (value === undefined && typeof registry?.catalog === 'function') {
+      const catalog = asPlainObject(registry.catalog())
+      if (typeof catalog?.defaultPreset === 'string' && catalog.defaultPreset.trim() !== '') value = catalog.defaultPreset.trim()
+    }
+    if (value !== undefined) state.permission = value
+  } catch {
+    // 读不到宿主默认权限档：hint 不给具体值
+  }
+  try {
+    const teams = serviceOf(host, 'agentTeams') as { defaultEnabled?: unknown } | undefined
+    if (typeof teams?.defaultEnabled === 'boolean') state.teamMode = teams.defaultEnabled
+  } catch {
+    // 读不到宿主默认 team 开关：hint 不给具体值
+  }
+  return state
 }
 
 // 与 src/config.ts 的 configPath 同一套解析（那边是模块私有函数，本文件不改它）；
@@ -360,6 +399,7 @@ function buildFields(
   template: LaunchConfig,
   candidates: CandidateSet,
   modelState: ModelState,
+  hostDefaults: HostDefaultsState,
 ): FieldView[] {
   const effortOptions = candidates.efforts[current.model] ?? []
   // 模型/强度的「宿主当前默认」按 design 问 2 取 catalog().default；目录拿不到时才回落 template。
@@ -392,7 +432,9 @@ function buildFields(
       editable: true,
       value: current.permission,
       options: candidates.permissions,
-      hint: `宿主当前默认：${template.permission}`,
+      hint: hostDefaults.permission === undefined
+        ? '未读到宿主当前默认权限档'
+        : `宿主当前默认：${hostDefaults.permission}`,
     },
     {
       name: 'preset',
@@ -400,14 +442,18 @@ function buildFields(
       editable: true,
       value: current.preset,
       options: presetFieldOptions(candidates.presets),
-      hint: `宿主当前默认：${template.preset}`,
+      hint: hostDefaults.preset === undefined
+        ? '未读到宿主当前默认档（auto 时兜底 standard）'
+        : `宿主当前默认：${hostDefaults.preset}`,
     },
     {
       name: 'team_mode',
       kind: 'boolean',
       editable: true,
       value: current.team_mode,
-      hint: template.team_mode ? '宿主当前默认：开' : '宿主当前默认：关',
+      hint: hostDefaults.teamMode === undefined
+        ? '未读到宿主当前默认'
+        : `宿主当前默认：${hostDefaults.teamMode ? '开' : '关'}`,
     },
     {
       name: 'allowVariableWorkspace',
@@ -466,6 +512,7 @@ async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } =
   const permissionState = permissionCandidates(host)
   const workspaceState = workspaceCandidates(host)
   const modelState = await modelCandidates(host)
+  const hostDefaults = hostDefaultsOf(host)
   const candidates: CandidateSet = {
     presets: presetOptionsOf(presetState.presets),
     permissions: permissionState.options,
@@ -489,7 +536,7 @@ async function readSnapshot(host: PanelHostCtx, extra: { reordered?: boolean } =
   const snapshot: PanelSnapshot = {
     current,
     template,
-    fields: buildFields(current, template, candidates, modelState),
+    fields: buildFields(current, template, candidates, modelState, hostDefaults),
     candidates,
     sources,
     failures: modelState.failures,

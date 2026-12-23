@@ -311,6 +311,109 @@ describe('GET /session-create/launch-options', () => {
     expect(second.fields.find(field => field.name === 'model')?.hint).toContain('deepseek-account/deepseek-flash')
   })
 
+  test('preset 的 hint 取宿主 agentPresets.defaultId，不随保存值变化、不恒显 auto', async () => {
+    const { path } = await tempConfig('get-preset-hint')
+    // 保存了具体档名，且与宿主当前默认档不同：字段值仍是保存值，hint 报宿主真实默认档。
+    await writeFile(path, configText({ preset: 'ops-ptc' }), 'utf8')
+    const presetList = [
+      { id: 'standard', name: '标准', description: '日常档' },
+      { id: 'cordis', description: '创造模式' },
+      { id: 'ops-ptc', name: 'OPS (PTC)', description: '代码驱动的 PTC 工具面' },
+    ]
+    const services = fullServices()
+    services.agentPresets = {
+      async list() { return presetList },
+      defaultId: 'cordis',
+    }
+    const first = fakeCtx({ services })
+    installPanel(first.ctx)
+    const json = JSON.parse((await callRoute(routeOf(first.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    const row = json.fields.find(field => field.name === 'preset')
+    expect(row?.value).toBe('ops-ptc')
+    expect(row?.hint).toBe('宿主当前默认：cordis')
+    expect(row?.hint).not.toContain('auto')
+
+    // 宿主默认档换成与保存值相同的档：hint 每次现读宿主，不写死也不缓存旧值。
+    const moved = fullServices()
+    moved.agentPresets = {
+      async list() { return presetList },
+      defaultId: 'ops-ptc',
+    }
+    const second = fakeCtx({ services: moved })
+    installPanel(second.ctx)
+    const reread = JSON.parse((await callRoute(routeOf(second.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    expect(reread.fields.find(field => field.name === 'preset')?.value).toBe('ops-ptc')
+    expect(reread.fields.find(field => field.name === 'preset')?.hint).toBe('宿主当前默认：ops-ptc')
+  })
+
+  test('preset 读不到宿主默认档时不冒充宿主默认', async () => {
+    const { path } = await tempConfig('get-preset-hint-missing')
+    await writeFile(path, configText({ preset: 'auto' }), 'utf8')
+    const noDefault = fakeCtx({ services: fullServices() })
+    installPanel(noDefault.ctx)
+    const json = JSON.parse((await callRoute(routeOf(noDefault.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    const row = json.fields.find(field => field.name === 'preset')
+    expect(row?.value).toBe('auto')
+    expect(row?.hint).toBe('未读到宿主当前默认档（auto 时兜底 standard）')
+    expect(row?.hint).not.toContain('宿主当前默认：')
+
+    // defaultId getter 抛错：按未读到处理，不拖垮整份快照。
+    const services = fullServices()
+    services.agentPresets = {
+      async list() { return [{ id: 'standard' }] },
+      get defaultId(): string { throw new Error('boom') },
+    }
+    const throwing = fakeCtx({ services })
+    installPanel(throwing.ctx)
+    const reply = await callRoute(routeOf(throwing.routes, PANEL_ROUTE), 'GET')
+    expect(reply.status).toBe(200)
+    const fallback = JSON.parse(reply.text) as Snapshot
+    expect(fallback.fields.find(field => field.name === 'preset')?.hint).toBe('未读到宿主当前默认档（auto 时兜底 standard）')
+  })
+
+  test('permission / team_mode 的 hint 只在真正读到宿主默认时显示具体值', async () => {
+    const { path } = await tempConfig('get-default-hints')
+    await writeFile(path, configText({ permission: 'danger-full-access', team_mode: true }), 'utf8')
+
+    // 读到宿主默认：permission 走 defaultPreset getter，team_mode 取 agentTeams.defaultEnabled。
+    const withDefaults = fullServices()
+    withDefaults.permissionPresets = { names: ['read-only', 'danger-full-access'], defaultPreset: 'workspace-write' }
+    withDefaults.agentTeams = { defaultEnabled: true }
+    const first = fakeCtx({ services: withDefaults })
+    installPanel(first.ctx)
+    const a = JSON.parse((await callRoute(routeOf(first.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    expect(a.fields.find(field => field.name === 'permission')?.value).toBe('danger-full-access')
+    expect(a.fields.find(field => field.name === 'permission')?.hint).toBe('宿主当前默认：workspace-write')
+    expect(a.fields.find(field => field.name === 'team_mode')?.value).toBe(true)
+    expect(a.fields.find(field => field.name === 'team_mode')?.hint).toBe('宿主当前默认：开')
+
+    // permission 只有 catalog().defaultPreset 时也认（与 hostInitialConfig 的读法一致）；team_mode 读到关。
+    const viaCatalog = fullServices()
+    viaCatalog.permissionPresets = { names: ['read-only'], catalog: () => ({ defaultPreset: 'read-only' }) }
+    viaCatalog.agentTeams = { defaultEnabled: false }
+    const second = fakeCtx({ services: viaCatalog })
+    installPanel(second.ctx)
+    const b = JSON.parse((await callRoute(routeOf(second.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    expect(b.fields.find(field => field.name === 'permission')?.hint).toBe('宿主当前默认：read-only')
+    expect(b.fields.find(field => field.name === 'team_mode')?.hint).toBe('宿主当前默认：关')
+
+    // 服务在但读不到默认值（permission 只有 names、agentTeams 没有 defaultEnabled）：不拿内置回落值冒充宿主默认。
+    const withoutDefaults = fullServices()
+    const third = fakeCtx({ services: withoutDefaults })
+    installPanel(third.ctx)
+    const c = JSON.parse((await callRoute(routeOf(third.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    expect(c.fields.find(field => field.name === 'permission')?.hint).toBe('未读到宿主当前默认权限档')
+    expect(c.fields.find(field => field.name === 'team_mode')?.hint).toBe('未读到宿主当前默认')
+
+    // 宿主服务全缺：permission / preset / team_mode 都不冒充宿主默认。
+    const bare = fakeCtx()
+    installPanel(bare.ctx)
+    const d = JSON.parse((await callRoute(routeOf(bare.routes, PANEL_ROUTE), 'GET')).text) as Snapshot
+    expect(d.fields.find(field => field.name === 'permission')?.hint).toBe('未读到宿主当前默认权限档')
+    expect(d.fields.find(field => field.name === 'preset')?.hint).toBe('未读到宿主当前默认档（auto 时兜底 standard）')
+    expect(d.fields.find(field => field.name === 'team_mode')?.hint).toBe('未读到宿主当前默认')
+  })
+
   test('「未分组」在数据层是空串而非 UI 文案（ungrouped）', async () => {
     const { path } = await tempConfig('get-ungrouped')
     await writeFile(path, configText({ workspace: '' }), 'utf8')
