@@ -1200,7 +1200,8 @@ describe('完成回执：接线', () => {
       process.env.DSH_SESSION_CREATE_LEDGER = ledgerPath
       process.env.DSH_SESSION_CREATE_OUTBOX = outboxFor('built')
       const { tools, events } = builtArtifact()
-      expect(events).toEqual(['session/event'])
+      // 现在还会挂 tools/pre-execute（主会话防呆），回执监听仍必须挂上 session/event。
+      expect(events).toContain('session/event')
 
       const spec = tools.get('create_session')
       if (spec === undefined) throw new Error('apply() registered no create_session tool')

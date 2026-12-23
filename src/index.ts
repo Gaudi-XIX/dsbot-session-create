@@ -31,6 +31,7 @@ import {
   type Transcript,
 } from './core'
 import { fallbackPresetPrompt, loadPresetPrompt } from './preset-prompt'
+import { installToolGuards } from './guards'
 
 export const name = 'session-create'
 export const inject = ['tools']
@@ -69,7 +70,7 @@ const MESSAGE_DESCRIPTION = [
   'This is how a dispatch that is already running gets corrected or added to, and how an idle Session is resumed in place without replaying its whole history into a new one.',
   'A running Session gets the message spliced into the turn that is in flight (mode "steer"): the host delivers it at once, so the Session reads it on its next step instead of waiting for the turn to end.',
   'An idle Session (its turn has finished) always gets the message queued into the same Session (mode "queue"), whether or not its last message carries a terminal mark and whether or not the dispatch ledger still lists it in flight. A terminal mark only says which receipt goes upstream; it never decides whether this Session may be continued.',
-  'Nothing yet proves the Session read it — read_session_transcript shows that.',
+  'After sending, end your turn: when the target Session finishes, its terminal receipt arrives by itself, so there is no need to read the transcript just to confirm this message was received.',
   'A session id this harness does not know is refused and nothing is sent; the call reports what it actually did.',
   'Read what the Session did with it afterwards using read_session_transcript.',
 ].join(' ')
@@ -78,12 +79,14 @@ const READ_DESCRIPTION = [
   'Read back what a Session has said and where it stands, by session id: its latest messages (oldest first) and whether its current turn has already ended.',
   'This is how a dispatched Session\'s result is collected without opening it by hand: pass the id from create_session or from the dispatch ledger.',
   '`last` sets how many messages to bring back (1..200, default 40); older ones remain readable with a bigger value.',
+  'While a dispatch is still running and its terminal receipt has not arrived, the Bot main session may read the same target only once per 10 minutes; later reads return a notice without the body. Pass `full: true` only when the user explicitly asked for the full transcript — it bypasses that throttle.',
 ].join(' ')
 
 const LIST_DESCRIPTION = [
   'List the Sessions this plugin dispatched, newest first, with each one\'s state right now: still working, its last turn finished, or a read error.',
   'By default only the dispatches made by the calling Session are listed; pass `all: true` to see every dispatch in the ledger.',
   'Use it to see which dispatches are ready to collect; read_session_transcript then gives the content.',
+  'While a dispatch from the Bot main session is still running with no terminal receipt, the list is shown once per 10 minutes; later calls return a notice without the list. Pass `full: true` only when the user explicitly asked — it bypasses that throttle.',
 ].join(' ')
 
 function statusLine(transcript: Transcript): string {
@@ -116,7 +119,7 @@ function formatTranscript(transcript: Transcript): string {
   return [...head, ...(body.length === 0 ? [] : body), ...tail].join('\n')
 }
 
-// 补话的回执：只陈述「宿主已收下并插进正在跑的那一轮」，不替会话说它看过（那要读回才成立）。
+// 补话的回执：只陈述「宿主已收下并插进正在跑的那一轮」，随后提示结束回合等回执，不引导去读转录确认投递。
 function formatMessage(result: MessageResult): string {
   const head = `Steered a message into Session ${result.sessionId}${result.title === undefined ? '' : ` · "${result.title}"`}.`
   const place = result.placement === undefined ? '' : `place: ${result.placement}`
@@ -130,7 +133,7 @@ function formatMessage(result: MessageResult): string {
     head,
     ...(place === '' ? [] : [place]),
     state,
-    'The host spliced it into the turn that is running (mode "steer"): the Session reads it on its next step, without waiting for that turn to finish. Nothing yet proves the Session has read it — read_session_transcript shows that.',
+    'The host spliced it into the turn that is running (mode "steer"): the Session reads it on its next step, without waiting for that turn to finish. Now end your turn; the terminal receipt will arrive by itself when the Session finishes, and there is no need to read the transcript to confirm delivery.',
     ...(ledger === '' ? [] : [ledger]),
   ].join('\n')
 }
@@ -262,6 +265,7 @@ export function apply(ctx: HostCtx): void {
       parameters: {
         sessionId: { type: 'string', required: true, description: 'The Session to read: the id create_session returned, or one listed by list_dispatched_sessions. It cannot be omitted — a dispatch can never be guessed.' },
         last: { type: 'number', description: 'How many of the newest messages to bring back (1..200; default 40).' },
+        full: { type: 'boolean', description: 'Set true only when the user explicitly asked to read the full transcript; it bypasses the in-flight read throttle that otherwise lets the Bot main session read a still-running dispatch once per 10 minutes.' },
       },
       output,
       async execute(args: ReadArgs) {
@@ -283,6 +287,7 @@ export function apply(ctx: HostCtx): void {
       parameters: {
         limit: { type: 'number', description: 'How many of the newest dispatches to show (1..20; default 5).' },
         all: { type: 'boolean', description: 'List every dispatch in the ledger instead of only the ones made by the calling Session (default false; for auditing).' },
+        full: { type: 'boolean', description: 'Set true only when the user explicitly asked; it bypasses the in-flight list throttle that otherwise lets the Bot main session list still-running dispatches once per 10 minutes.' },
       },
       output,
       async execute(args: { limit?: number; all?: boolean }, exec?: unknown) {
@@ -356,6 +361,10 @@ export function apply(ctx: HostCtx): void {
   // 这一处挂在 ctx 上而不是工具里 —— 没人调用工具时也要有东西替我们盯着（用户 2026-10-28 要求）。
   // 设置页面板：档位下拉/默认档写回/launch-options.json 编辑（src/panel.ts，宿主半边自己的能力面）。
   installPanel(ctx)
+
+  // 工具层防呆（2026-12-23 治理报告 §四② 2-4）：主 Bot 会话拦前台长 sleep、
+  // 在途转录/台账限流、schedule_create 短定时器守卫。只在 tools/pre-execute 上做机械检查。
+  installToolGuards(ctx)
 
   installDispatchNotify(ctx)
 

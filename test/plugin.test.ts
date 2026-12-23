@@ -290,7 +290,8 @@ describe('给已存在的会话补一条消息（构建产物）', () => {
     expect(calls.prompt[0]).toMatchObject({ sessionId: 'sess-live', mode: 'steer', content: [{ type: 'text', text: '别把契约文件漏掉' }] })
     expect(text).toContain('Steered a message into Session sess-live')
     expect(text).toContain('The host spliced it into the turn that is running (mode "steer")')
-    expect(text).toContain('Nothing yet proves the Session has read it')
+    expect(text).toContain('the terminal receipt will arrive by itself when the Session finishes')
+    expect(text).not.toContain('Nothing yet proves')
   })
 
   test('参数齐全且必填项正确', () => {

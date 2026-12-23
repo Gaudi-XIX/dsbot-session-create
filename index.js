@@ -1382,6 +1382,27 @@ async function readBotState(path) {
     return;
   }
 }
+async function loadBotState(opts) {
+  return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home));
+}
+async function mainBotSessionIds(opts = {}) {
+  const ids = new Set;
+  const state = await loadBotState(opts);
+  if (state === undefined)
+    return ids;
+  for (const bot of Object.values(state.bots)) {
+    const sessionId = currentSessionOf(bot);
+    if (sessionId !== "")
+      ids.add(sessionId);
+  }
+  return ids;
+}
+async function isMainBotSession(sessionId, opts = {}) {
+  const wanted = (sessionId ?? "").trim();
+  if (wanted === "")
+    return false;
+  return (await mainBotSessionIds(opts)).has(wanted);
+}
 function botLabelOf(botId, botName) {
   if (botName !== undefined && botName !== "")
     return botName;
@@ -3557,6 +3578,266 @@ async function loadPresetPrompt(services) {
   }
 }
 
+// src/guards.ts
+var SHELL_TOOLS = new Set(["ops_bash", "pwsh", "bash"]);
+var MIN_FOREGROUND_SLEEP_SECONDS = 20;
+var READ_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+var SCHEDULE_GUARD_WINDOW_MS = 10 * 60 * 1000;
+var THROTTLE_NOTICE_KIND = "IN_FLIGHT_READ_THROTTLED";
+var SCHEDULE_GUARD_KIND = "IN_FLIGHT_SCHEDULE_TIMER";
+var FOREGROUND_SLEEP_KIND = "MAIN_SESSION_FOREGROUND_SLEEP";
+var SLEEP_UNIT_SECONDS = { "": 1, s: 1, m: 60, h: 3600, d: 86400 };
+function parseGnuSleepToken(token) {
+  const m = /^([0-9]*\.?[0-9]+)([smhd]?)$/i.exec(token.trim());
+  if (m === null)
+    return;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || value < 0)
+    return;
+  const unit = SLEEP_UNIT_SECONDS[(m[2] ?? "").toLowerCase()];
+  if (unit === undefined)
+    return;
+  return value * unit;
+}
+function parseStartSleepArgs(args) {
+  const ms = /(?:-milliseconds|-ms|-m)\s+([0-9]*\.?[0-9]+)/i.exec(args);
+  if (ms !== null) {
+    const value = Number(ms[1]);
+    return Number.isFinite(value) ? value / 1000 : undefined;
+  }
+  const sec = /(?:-seconds|-s)\s+([0-9]*\.?[0-9]+)/i.exec(args);
+  if (sec !== null) {
+    const value = Number(sec[1]);
+    return Number.isFinite(value) ? value : undefined;
+  }
+  const positional = /^\s*([0-9]*\.?[0-9]+)/.exec(args);
+  if (positional !== null) {
+    const value = Number(positional[1]);
+    return Number.isFinite(value) ? value : undefined;
+  }
+  return;
+}
+function scanLongSleeps(command, thresholdSeconds = MIN_FOREGROUND_SLEEP_SECONDS) {
+  const hits = [];
+  if (typeof command !== "string" || command.trim() === "")
+    return hits;
+  for (const match of command.matchAll(/\bstart-sleep\b([^\n;&|]*)/gi)) {
+    const seconds = parseStartSleepArgs(match[1] ?? "");
+    if (seconds !== undefined && seconds >= thresholdSeconds) {
+      hits.push({ seconds, kind: "start-sleep", snippet: (match[0] ?? "").trim() });
+    }
+  }
+  for (const match of command.matchAll(/(?<![\w-])sleep\b([^\n;&|]*)/gi)) {
+    const args = match[1] ?? "";
+    for (const token of args.split(/\s+/)) {
+      const seconds = parseGnuSleepToken(token);
+      if (seconds === undefined)
+        continue;
+      if (seconds >= thresholdSeconds) {
+        hits.push({ seconds, kind: "sleep", snippet: `sleep ${token}`.trim() });
+        break;
+      }
+    }
+  }
+  return hits;
+}
+function findLongSleep(command, thresholdSeconds = MIN_FOREGROUND_SLEEP_SECONDS) {
+  return scanLongSleeps(command, thresholdSeconds)[0];
+}
+
+class ReadThrottle {
+  windowMs;
+  now;
+  last = new Map;
+  constructor(windowMs = READ_THROTTLE_WINDOW_MS, now = Date.now) {
+    this.windowMs = windowMs;
+    this.now = now;
+  }
+  check(key) {
+    const at = this.now();
+    const previous = this.last.get(key);
+    if (previous !== undefined && at - previous < this.windowMs)
+      return { allow: false, lastAt: previous };
+    this.last.set(key, at);
+    return { allow: true };
+  }
+  peek(key) {
+    return this.last.get(key);
+  }
+  reset() {
+    this.last.clear();
+  }
+}
+function parseDtstart(rrule) {
+  const m = /DTSTART[^:\n]*:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)/i.exec(rrule);
+  if (m === null)
+    return;
+  const [year, month, day, hour, minute, second] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
+  const base = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (!Number.isFinite(base))
+    return;
+  return m[7].toUpperCase() === "Z" ? base : base - 8 * 60 * 60 * 1000;
+}
+function freqOf(rrule) {
+  const m = /FREQ=([A-Z]+)/i.exec(rrule);
+  return m === null ? "" : (m[1] ?? "").toUpperCase();
+}
+function scheduleVerdict(args, now, windowMs = SCHEDULE_GUARD_WINDOW_MS) {
+  if (args?.target === "new_once" || args?.target === "new")
+    return { deny: false };
+  const rrule = typeof args.rrule === "string" ? args.rrule : "";
+  if (rrule.trim() === "")
+    return { deny: false };
+  const freq = freqOf(rrule);
+  const highFrequency = freq === "SECONDLY" || freq === "MINUTELY";
+  const dtstart = parseDtstart(rrule);
+  const soon = dtstart !== undefined && dtstart <= now + windowMs;
+  if (!highFrequency && !soon)
+    return { deny: false };
+  const why = highFrequency ? `a high-frequency rule (FREQ=${freq}) fires again within minutes` : "its next trigger is within 10 minutes";
+  return {
+    deny: true,
+    reason: `Refused: a dispatch from this main session is still in flight, so target=this_session with ${why} ` + "is a timer used to poll for the receipt. The receipt arrives by itself when the dispatched Session finishes — " + "end this turn and wait for it instead of scheduling a timer. (A timer for something the user explicitly asked for " + "is allowed once no dispatch of yours is in flight.)"
+  };
+}
+var isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+async function targetRunning(ctx, sessionId) {
+  const controller = ctx.sessionController;
+  if (typeof controller?.resolveAgent !== "function")
+    return false;
+  try {
+    const resolved = await controller.resolveAgent(sessionId);
+    return isRecord(resolved) && !("error" in resolved) && isRecord(resolved.agent) && resolved.agent.status === "running";
+  } catch {
+    return false;
+  }
+}
+async function runningInFlightDispatches(ctx, callerSessionId, opts) {
+  let records;
+  try {
+    records = await readLedger(opts.ledgerPath ?? defaultLedgerPath());
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const record of records) {
+    if (record.dispatcherSessionId !== callerSessionId)
+      continue;
+    if (typeof record.notifiedAt === "number")
+      continue;
+    if (await targetRunning(ctx, record.sessionId))
+      out.push(record);
+  }
+  return out;
+}
+function sleepRefusal(hit, thresholdSeconds) {
+  const seconds = Number.isInteger(hit.seconds) ? String(hit.seconds) : hit.seconds.toFixed(1);
+  return `Refused: this is the Bot's main session, and the command waits in the foreground for ${seconds}s ` + `(≥${thresholdSeconds}s). Foreground waiting here only burns the main session's turn; the command does not need to run. ` + "Correct exits: (1) a dispatched Session's receipt arrives by itself once it finishes — end this turn and wait for it; " + "(2) for a local long-running task, start it with run_in_background and collect it with job_output({wait:true}); " + "(3) work sessions are not restricted — dispatch the waiting there. Nothing was run.";
+}
+function readThrottleNotice(target) {
+  return `Not read again: Session ${target} is still running and no terminal receipt has arrived for this dispatch yet. ` + "You already read it once within the last 10 minutes; the receipt will arrive by itself when it finishes — " + "end this turn instead of polling. This throttle applies only to the Bot's main session while a dispatch is in flight. " + "To read the full transcript anyway (the user explicitly asked), call read_session_transcript with full: true.";
+}
+function listThrottleNotice() {
+  return "Not listed again: a dispatch from this main session is still running with no terminal receipt yet, and you listed " + "the dispatches once within the last 10 minutes; the receipt will arrive by itself — end this turn instead of polling. " + "To list anyway (the user explicitly asked), call list_dispatched_sessions with full: true.";
+}
+function installToolGuards(ctx, deps = {}) {
+  const on = ctx.on;
+  if (typeof on !== "function")
+    return;
+  const now = deps.now ?? (() => Date.now());
+  const threshold = deps.sleepThresholdSeconds ?? MIN_FOREGROUND_SLEEP_SECONDS;
+  const throttle = deps.throttle ?? new ReadThrottle(deps.readWindowMs ?? READ_THROTTLE_WINDOW_MS, now);
+  const botOpts = deps.botStatePath === undefined ? {} : { botStatePath: deps.botStatePath };
+  const ledgerOpts = { ledgerPath: deps.ledgerPath };
+  on("tools/pre-execute", async (exec, next) => {
+    try {
+      const toolName = typeof exec?.name === "string" ? exec.name : "";
+      const caller = dispatcherSessionOf(exec);
+      if (caller === undefined || !await isMainBotSession(caller, botOpts))
+        return next();
+      if (SHELL_TOOLS.has(toolName)) {
+        const args = isRecord(exec.arguments) ? exec.arguments : undefined;
+        if (args === undefined)
+          return next();
+        if (typeof args.script_path === "string" && args.script_path.trim() !== "")
+          return next();
+        if (typeof args.command !== "string")
+          return next();
+        const hit = findLongSleep(args.command, threshold);
+        if (hit === undefined)
+          return next();
+        const denial = {
+          kind: "deny",
+          reason: sleepRefusal(hit, threshold),
+          info: { name: FOREGROUND_SLEEP_KIND, code: FOREGROUND_SLEEP_KIND, seconds: hit.seconds }
+        };
+        return denial;
+      }
+      if (toolName === "schedule_create") {
+        const running = await runningInFlightDispatches(ctx, caller, ledgerOpts);
+        if (running.length === 0)
+          return next();
+        const verdict = scheduleVerdict(isRecord(exec.arguments) ? exec.arguments : {}, now(), deps.scheduleWindowMs ?? SCHEDULE_GUARD_WINDOW_MS);
+        if (!verdict.deny)
+          return next();
+        const denial = {
+          kind: "deny",
+          reason: verdict.reason,
+          info: { name: SCHEDULE_GUARD_KIND, code: SCHEDULE_GUARD_KIND }
+        };
+        return denial;
+      }
+      if (toolName === "read_session_transcript") {
+        const args = isRecord(exec.arguments) ? exec.arguments : {};
+        if (args.full === true)
+          return next();
+        const target = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+        if (target === "")
+          return next();
+        let record;
+        try {
+          record = (await readLedger(ledgerOpts.ledgerPath ?? defaultLedgerPath())).find((item) => item.sessionId === target);
+        } catch {
+          return next();
+        }
+        if (record === undefined || typeof record.notifiedAt === "number")
+          return next();
+        if (!await targetRunning(ctx, target))
+          return next();
+        const decision = throttle.check(`read|${caller}|${target}`);
+        if (decision.allow)
+          return next();
+        const denial = {
+          kind: "deny",
+          reason: readThrottleNotice(target),
+          info: { name: THROTTLE_NOTICE_KIND, code: THROTTLE_NOTICE_KIND, lastReadAt: decision.lastAt }
+        };
+        return denial;
+      }
+      if (toolName === "list_dispatched_sessions") {
+        const args = isRecord(exec.arguments) ? exec.arguments : {};
+        if (args.full === true)
+          return next();
+        const running = await runningInFlightDispatches(ctx, caller, ledgerOpts);
+        if (running.length === 0)
+          return next();
+        const decision = throttle.check(`list|${caller}`);
+        if (decision.allow)
+          return next();
+        const denial = {
+          kind: "deny",
+          reason: listThrottleNotice(),
+          info: { name: THROTTLE_NOTICE_KIND, code: THROTTLE_NOTICE_KIND, lastReadAt: decision.lastAt }
+        };
+        return denial;
+      }
+      return next();
+    } catch {
+      return next();
+    }
+  });
+}
+
 // src/index.ts
 var name = "session-create";
 var inject = ["tools"];
@@ -3591,19 +3872,21 @@ var MESSAGE_DESCRIPTION = [
   "This is how a dispatch that is already running gets corrected or added to, and how an idle Session is resumed in place without replaying its whole history into a new one.",
   'A running Session gets the message spliced into the turn that is in flight (mode "steer"): the host delivers it at once, so the Session reads it on its next step instead of waiting for the turn to end.',
   'An idle Session (its turn has finished) always gets the message queued into the same Session (mode "queue"), whether or not its last message carries a terminal mark and whether or not the dispatch ledger still lists it in flight. A terminal mark only says which receipt goes upstream; it never decides whether this Session may be continued.',
-  "Nothing yet proves the Session read it — read_session_transcript shows that.",
+  "After sending, end your turn: when the target Session finishes, its terminal receipt arrives by itself, so there is no need to read the transcript just to confirm this message was received.",
   "A session id this harness does not know is refused and nothing is sent; the call reports what it actually did.",
   "Read what the Session did with it afterwards using read_session_transcript."
 ].join(" ");
 var READ_DESCRIPTION = [
   "Read back what a Session has said and where it stands, by session id: its latest messages (oldest first) and whether its current turn has already ended.",
   "This is how a dispatched Session's result is collected without opening it by hand: pass the id from create_session or from the dispatch ledger.",
-  "`last` sets how many messages to bring back (1..200, default 40); older ones remain readable with a bigger value."
+  "`last` sets how many messages to bring back (1..200, default 40); older ones remain readable with a bigger value.",
+  "While a dispatch is still running and its terminal receipt has not arrived, the Bot main session may read the same target only once per 10 minutes; later reads return a notice without the body. Pass `full: true` only when the user explicitly asked for the full transcript — it bypasses that throttle."
 ].join(" ");
 var LIST_DESCRIPTION = [
   "List the Sessions this plugin dispatched, newest first, with each one's state right now: still working, its last turn finished, or a read error.",
   "By default only the dispatches made by the calling Session are listed; pass `all: true` to see every dispatch in the ledger.",
-  "Use it to see which dispatches are ready to collect; read_session_transcript then gives the content."
+  "Use it to see which dispatches are ready to collect; read_session_transcript then gives the content.",
+  "While a dispatch from the Bot main session is still running with no terminal receipt, the list is shown once per 10 minutes; later calls return a notice without the list. Pass `full: true` only when the user explicitly asked — it bypasses that throttle."
 ].join(" ");
 function statusLine(transcript) {
   const how = transcript.statusFrom === "host" ? "the harness reports this Session as" : "";
@@ -3642,7 +3925,7 @@ function formatMessage(result) {
     head,
     ...place === "" ? [] : [place],
     state,
-    'The host spliced it into the turn that is running (mode "steer"): the Session reads it on its next step, without waiting for that turn to finish. Nothing yet proves the Session has read it — read_session_transcript shows that.',
+    'The host spliced it into the turn that is running (mode "steer"): the Session reads it on its next step, without waiting for that turn to finish. Now end your turn; the terminal receipt will arrive by itself when the Session finishes, and there is no need to read the transcript to confirm delivery.',
     ...ledger === "" ? [] : [ledger]
   ].join(`
 `);
@@ -3732,7 +4015,8 @@ function apply(ctx) {
     description: READ_DESCRIPTION,
     parameters: {
       sessionId: { type: "string", required: true, description: "The Session to read: the id create_session returned, or one listed by list_dispatched_sessions. It cannot be omitted — a dispatch can never be guessed." },
-      last: { type: "number", description: "How many of the newest messages to bring back (1..200; default 40)." }
+      last: { type: "number", description: "How many of the newest messages to bring back (1..200; default 40)." },
+      full: { type: "boolean", description: "Set true only when the user explicitly asked to read the full transcript; it bypasses the in-flight read throttle that otherwise lets the Bot main session read a still-running dispatch once per 10 minutes." }
     },
     output,
     async execute(args) {
@@ -3751,7 +4035,8 @@ function apply(ctx) {
     description: LIST_DESCRIPTION,
     parameters: {
       limit: { type: "number", description: "How many of the newest dispatches to show (1..20; default 5)." },
-      all: { type: "boolean", description: "List every dispatch in the ledger instead of only the ones made by the calling Session (default false; for auditing)." }
+      all: { type: "boolean", description: "List every dispatch in the ledger instead of only the ones made by the calling Session (default false; for auditing)." },
+      full: { type: "boolean", description: "Set true only when the user explicitly asked; it bypasses the in-flight list throttle that otherwise lets the Bot main session list still-running dispatches once per 10 minutes." }
     },
     output,
     async execute(args, exec) {
@@ -3805,6 +4090,7 @@ function apply(ctx) {
   }));
   refreshCreateDescription(createTool, ctx, presetState);
   installPanel(ctx);
+  installToolGuards(ctx);
   installDispatchNotify(ctx);
   installAutoResume(ctx);
 }

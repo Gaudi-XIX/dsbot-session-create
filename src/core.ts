@@ -1303,11 +1303,35 @@ async function readBotState(path: string): Promise<BotState | undefined> {
   }
 }
 
-type BotStateOpts = { botStatePath?: string; env?: Record<string, string | undefined>; home?: string; botState?: BotState }
+export type BotStateOpts = { botStatePath?: string; env?: Record<string, string | undefined>; home?: string; botState?: BotState }
 
 /** 一次读、多批用：调用方先读一次再传下去。 */
 async function loadBotState(opts: BotStateOpts): Promise<BotState | undefined> {
   return readBotState(opts.botStatePath ?? defaultBotStatePath(opts.env, opts.home))
+}
+
+/**
+ * 此刻所有 Bot 的**主会话** id（`bots[*].sessionId`）。
+ * 用于把「主 Bot 会话」和「工作会话（create_session 派出去、不在 bots[*].sessionId 里）」分开：
+ * 前台长 sleep 拦截、在途转录限流、schedule 守卫只对前者生效（2026-12-23 治理报告 §四②）。
+ * state 读不出来就返回空集合 —— 判不出主会话时一律不拦（fail-open，不误伤工作会话）。
+ */
+export async function mainBotSessionIds(opts: BotStateOpts = {}): Promise<Set<string>> {
+  const ids = new Set<string>()
+  const state = await loadBotState(opts)
+  if (state === undefined) return ids
+  for (const bot of Object.values(state.bots)) {
+    const sessionId = currentSessionOf(bot)
+    if (sessionId !== '') ids.add(sessionId)
+  }
+  return ids
+}
+
+/** 这个会话 id 是不是某个 Bot 此刻的主会话。判不出、读不到都按否（fail-open）。 */
+export async function isMainBotSession(sessionId: string, opts: BotStateOpts = {}): Promise<boolean> {
+  const wanted = (sessionId ?? '').trim()
+  if (wanted === '') return false
+  return (await mainBotSessionIds(opts)).has(wanted)
 }
 
 function botLabelOf(botId: string | undefined, botName: string | undefined): string {
